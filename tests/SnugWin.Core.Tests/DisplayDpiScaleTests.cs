@@ -177,4 +177,65 @@ public sealed class DisplayDpiScaleTests
         };
         return rig;
     }
+
+    [Fact]
+    public async Task NeedsScaleRestore_DetectsExternalDpiDriftAndSetWidthRestoresIt()
+    {
+        var rig = WithDpi(4, 100);
+        var svc = rig.Service();
+        uint id = await svc.CreateAsync(Fit);
+        Assert.False(svc.NeedsScaleRestore(id, Fit.BaseWidth));
+
+        int idx = rig.Desktop.FindIndex(m => m.Cherry is not null);
+        Assert.True(idx >= 0);
+        var drifted = rig.Desktop[idx];
+        rig.Desktop[idx] = drifted with { Mode = drifted.Mode with { DpiScalePercent = 100 } };
+
+        Assert.True(svc.NeedsScaleRestore(id, Fit.BaseWidth));
+        int writesBefore = rig.Writes.Count;
+        await svc.SetWidthAsync(id, Fit.BaseWidth);
+
+        Assert.False(svc.NeedsScaleRestore(id, Fit.BaseWidth));
+        Assert.Equal(200, rig.Desktop[idx].Mode.DpiScalePercent);
+        Assert.Equal([200, 200], rig.ScaleRequests);
+        Assert.Equal(writesBefore + 1, rig.Writes.Count);
+    }
+
+    [Fact]
+    public async Task NeedsScaleRestore_RespectsClampedMaxDpiWithoutFalsePositive()
+    {
+        var rig = WithDpi(3, 100);
+        var svc = rig.Service();
+        uint id = await svc.CreateAsync(Fit);
+
+        var screen = Assert.Single(rig.Desktop, m => m.Cherry is not null);
+        Assert.Equal(175, screen.Mode.DpiScalePercent);
+        Assert.False(svc.NeedsScaleRestore(id, Fit.BaseWidth));
+    }
+
+    [Fact]
+    public async Task NeedsScaleRestore_ReturnsFalseWhenPixelSizeMismatchesOrDpiRangeUnavailable()
+    {
+        var rig = WithDpi(4, 100);
+        var svc = rig.Service();
+        uint id = await svc.CreateAsync(Fit);
+        var (pw, ph) = Fit.PixelSize(Fit.BaseWidth);
+
+        int idx = rig.Desktop.FindIndex(m => m.Cherry is not null);
+        Assert.True(idx >= 0);
+        var original = rig.Desktop[idx];
+
+        rig.Desktop[idx] = original with
+        {
+            Mode = new DisplayModeInfo(pw + 200, ph + 200, 60, 100)
+        };
+        Assert.False(svc.NeedsScaleRestore(id, Fit.BaseWidth));
+
+        rig.Desktop[idx] = original with
+        {
+            DpiRange = null,
+            Mode = new DisplayModeInfo(pw, ph, 60, 100)
+        };
+        Assert.False(svc.NeedsScaleRestore(id, Fit.BaseWidth));
+    }
 }

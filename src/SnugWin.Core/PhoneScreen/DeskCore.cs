@@ -187,9 +187,13 @@ internal sealed class DeskCore
 
     public async Task<bool> SwitchWidthAsync(uint id, int width)
     {
-        if (Displays.WidthOf(id) == width) return true;
+        bool widthMatches = Displays.WidthOf(id) == width;
+        bool scaleDrifted = Displays.NeedsScaleRestore(id, width);
+        if (widthMatches && !scaleDrifted) return true;
         try
         {
+            if (widthMatches && scaleDrifted)
+                Log.Info($"检测到虚拟屏 #{id} 缩放偏离目标档位，正在自动恢复");
             await Displays.SetWidthAsync(id, width);
             return true;
         }

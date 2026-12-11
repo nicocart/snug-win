@@ -55,6 +55,8 @@ public sealed class KeepScreensReadyTests : IDisposable
         public Dictionary<uint, int> Widths { get; } = new();
         public int RetireCount { get; private set; }
         public int CreateCount { get; private set; }
+        public int SetWidthCount { get; private set; }
+        public bool ScaleDrifted { get; set; }
         public bool AlwaysFailCreate { get; set; }
 
         public Task<uint> CreateAsync(ScreenFit fit, CancellationToken ct = default) =>
@@ -92,10 +94,16 @@ public sealed class KeepScreensReadyTests : IDisposable
 
         public bool IsOnline(uint displayId) => ActiveFits.ContainsKey(displayId);
         public int? WidthOf(uint displayId) => Widths.TryGetValue(displayId, out int w) ? w : null;
+        public bool NeedsScaleRestore(uint displayId, int width) => ActiveFits.ContainsKey(displayId) && ScaleDrifted;
 
         public Task SetWidthAsync(uint displayId, int width, CancellationToken ct = default)
         {
-            if (ActiveFits.ContainsKey(displayId)) Widths[displayId] = width;
+            SetWidthCount++;
+            if (ActiveFits.ContainsKey(displayId))
+            {
+                Widths[displayId] = width;
+                ScaleDrifted = false;
+            }
             return Task.CompletedTask;
         }
 
@@ -449,5 +457,71 @@ public sealed class KeepScreensReadyTests : IDisposable
         // Empty or zero-sized visible list -> null
         Assert.Null(CursorHome.Edge(new PointD(3000, 3000), []));
         Assert.Null(CursorHome.Edge(new PointD(3000, 3000), [RectD.Zero]));
+    }
+
+    [Fact]
+    public async Task PhoneDesk_SetRemoteTrue_RestoresDriftedDpiOnPreparedScreenEvenWhenWidthMatches()
+    {
+        var displays = new FakeDisplays();
+        var windows = new FakeWindows();
+        var timeline = new FakeTimeline();
+
+        var desk = new PhoneDesk(
+            displays,
+            windows,
+            new FakeApps(),
+            _paths,
+            timeline,
+            defaultZoom: 2,
+            prepared: true);
+
+        desk.SetWanted(true);
+        await desk.IdleAsync();
+        Assert.Equal(1, displays.CreateCount);
+        Assert.Equal(0, displays.SetWidthCount);
+        Assert.Equal(PhoneScreenPhase.Ready, desk.State.ScreenPhase);
+
+        displays.ScaleDrifted = true;
+        desk.SetRemote(true);
+        await desk.IdleAsync();
+
+        Assert.Equal(1, displays.CreateCount);
+        Assert.Equal(1, displays.SetWidthCount);
+        Assert.False(displays.ScaleDrifted);
+
+        await desk.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task PhoneDesk_DisplaysChanged_RestoresDriftedDpiForDesktopModeScreen()
+    {
+        var displays = new FakeDisplays();
+        var windows = new FakeWindows();
+        var timeline = new FakeTimeline();
+
+        var desk = new PhoneDesk(
+            displays,
+            windows,
+            new FakeApps(),
+            _paths,
+            timeline,
+            defaultZoom: 2,
+            behavior: ScreenBehavior.Desktop,
+            prepared: true);
+
+        desk.SetRemote(true);
+        desk.SetWanted(true);
+        await desk.IdleAsync();
+        Assert.Equal(PhoneScreenPhase.Ready, desk.State.ScreenPhase);
+        Assert.Equal(0, displays.SetWidthCount);
+
+        displays.ScaleDrifted = true;
+        desk.DisplaysChanged();
+        await desk.IdleAsync();
+
+        Assert.Equal(1, displays.SetWidthCount);
+        Assert.False(displays.ScaleDrifted);
+
+        await desk.ShutdownAsync();
     }
 }
