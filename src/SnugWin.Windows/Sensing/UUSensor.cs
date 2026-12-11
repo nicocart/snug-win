@@ -20,9 +20,8 @@ namespace SnugWin.Windows.Sensing;
 /// </summary>
 public sealed class UUSensor
 {
-    private static readonly TimeSpan WakeInterval = TimeSpan.FromSeconds(10);
-
     private readonly ControllerTableProbe _controllers;
+    private readonly ControllerWakeGate _wakeGate = new();
     private readonly StreamLogActivityTracker _streamLog = new();
     private readonly UUProcessWatch _serverWatch;
     private readonly UUProcessWatch _clientWatch;
@@ -30,7 +29,6 @@ public sealed class UUSensor
     private int? _lastServerPid;
     private string? _resolvedLogDir;
     private bool _loggedLogReadError;
-    private long _lastWakeTick;
     private bool _loggedWakeSuccess;
 
     public UUSensor()
@@ -55,6 +53,8 @@ public sealed class UUSensor
         long? bytes = ReadStreamLogBytes(serverPid);
         bool? active = _streamLog.Observe(serverPid, bytes, bytes.HasValue, wallClock, wasConnected);
         bool sessionActive = overlayVisible || active == true;
+        if (!sessionActive || clientPid is null)
+            _wakeGate.ObserveState(clientPid, sessionActive, hasControllerNames: false);
         var controllers = _controllers.Poll(clientPid, sessionActive);
 
         return (new UUSignals(overlayVisible, controllers, active) { ManualOverride = ManualOverride }, wallClock);
@@ -133,20 +133,27 @@ public sealed class UUSensor
 
         if (hwnds.Count == 0) return ControllerTable.Unreadable;
         var table = UiaHelper.ReadGameViewerControllers(hwnds);
-        if (table.Names.Count > 0) return table;
-
-        // Empty tree usually means Qt never rendered the panel. Wake once per interval so a
-        // genuinely controller-less session does not flicker the UU window continuously.
-        if (!sessionActive || hiddenHome.Count == 0) return table;
-        long nowTicks = Stopwatch.GetTimestamp();
-        if (_lastWakeTick != 0 && Stopwatch.GetElapsedTime(_lastWakeTick, nowTicks) < WakeInterval)
+        if (table.Names.Count > 0)
+        {
+            _wakeGate.ObserveState(clientPid, sessionActive, hasControllerNames: true);
             return table;
-        _lastWakeTick = nowTicks;
+        }
+
+        // Empty tree usually means Qt never rendered the panel. Wake once per interval and cap
+        // consecutive failed wakes per session so a persistently unreadable UU window does not flicker continuously.
+        if (!sessionActive || hiddenHome.Count == 0)
+        {
+            if (!sessionActive)
+                _wakeGate.ObserveState(clientPid, sessionActive: false, hasControllerNames: false);
+            return table;
+        }
+        if (!_wakeGate.TryBeginWake(clientPid)) return table;
 
         foreach (var hwnd in hiddenHome)
         {
             if (!UiaHelper.TryWakeAndRead(hwnd, out var woken)) continue;
             if (woken.Names.Count == 0) continue;
+            _wakeGate.RecordOutcome(clientPid, succeeded: true, out _);
             if (!_loggedWakeSuccess)
             {
                 _loggedWakeSuccess = true;
@@ -154,6 +161,9 @@ public sealed class UUSensor
             }
             return woken;
         }
+        _wakeGate.RecordOutcome(clientPid, succeeded: false, out bool justSuppressed);
+        if (justSuppressed)
+            Log.Info("UU 主窗连续离屏唤醒未读到控制端，本次会话暂停继续唤醒（如需自动识别机型，可保持 UU 主窗后台打开不缩托盘）");
         return table;
     }
 
