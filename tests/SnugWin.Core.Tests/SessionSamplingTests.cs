@@ -220,6 +220,93 @@ public sealed class SessionSamplingTests
         }
     }
 
+    [Fact]
+    public void ControllerWakeGateSuppressesAfterMaxConsecutiveFailures()
+    {
+        var gate = new ControllerWakeGate();
+
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(0)));
+        Assert.False(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(5)));
+        gate.RecordOutcome(42, succeeded: false, out bool firstSuppressed);
+        Assert.False(firstSuppressed);
+
+        Assert.False(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(9.9)));
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(10)));
+        gate.RecordOutcome(42, succeeded: false, out bool secondSuppressed);
+        Assert.True(secondSuppressed);
+
+        Assert.False(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(20)));
+        Assert.False(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(70)));
+    }
+
+    [Fact]
+    public void ControllerWakeGateResetsWhenSessionEnds()
+    {
+        var gate = new ControllerWakeGate();
+
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(0)));
+        gate.RecordOutcome(42, succeeded: false, out _);
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(10)));
+        gate.RecordOutcome(42, succeeded: false, out bool suppressed);
+        Assert.True(suppressed);
+        Assert.False(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(25)));
+
+        gate.ObserveState(42, sessionActive: false, hasControllerNames: false);
+        gate.ObserveState(42, sessionActive: true, hasControllerNames: false);
+
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(26)));
+    }
+
+    [Fact]
+    public void ControllerWakeGateResetsOnClientPidChangeOrReadableNames()
+    {
+        var gate = new ControllerWakeGate();
+
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(0)));
+        gate.RecordOutcome(42, succeeded: false, out _);
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(10)));
+        gate.RecordOutcome(42, succeeded: false, out bool suppressed);
+        Assert.True(suppressed);
+        Assert.False(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(25)));
+
+        // Switching to a new client PID resets the gate and allows immediate wake.
+        Assert.True(gate.TryBeginWakeAt(77, TimeSpan.FromSeconds(25)));
+        gate.RecordOutcome(77, succeeded: false, out _);
+        Assert.True(gate.TryBeginWakeAt(77, TimeSpan.FromSeconds(35)));
+        gate.RecordOutcome(77, succeeded: false, out bool secondSuppressed);
+        Assert.True(secondSuppressed);
+        Assert.False(gate.TryBeginWakeAt(77, TimeSpan.FromSeconds(50)));
+
+        // Reading controller names normally resets the circuit breaker for the current session.
+        gate.ObserveState(77, sessionActive: true, hasControllerNames: true);
+        Assert.True(gate.TryBeginWakeAt(77, TimeSpan.FromSeconds(51)));
+    }
+
+    [Fact]
+    public void ControllerWakeGateResetsFailureCountAfterSuccess()
+    {
+        var gate = new ControllerWakeGate();
+
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(0)));
+        gate.RecordOutcome(42, succeeded: false, out bool s1);
+        Assert.False(s1);
+
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(10)));
+        gate.RecordOutcome(42, succeeded: true, out bool s2);
+        Assert.False(s2);
+
+        // One failure after a prior success should not trip the 2-failure circuit breaker.
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(20)));
+        gate.RecordOutcome(42, succeeded: false, out bool s3);
+        Assert.False(s3);
+
+        // A second consecutive failure now trips the breaker.
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(30)));
+        gate.RecordOutcome(42, succeeded: false, out bool s4);
+        Assert.True(s4);
+        Assert.False(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(45)));
+    }
+
     private static IReadOnlyList<SessionTransition> Sample(RemoteSession session, StreamLogActivityTracker log,
         double seconds, long bytes, ControllerTable? controllers = null)
     {
