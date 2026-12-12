@@ -286,8 +286,11 @@ internal sealed class TouchDesk : IDeskMode
         p.SheetWidth = WidthHolding(look.Sheet);
         SetPlacement(p);
         bool moved = p.Settled is null || !look.Frame.Matches(p.Settled.Value.Frame);
-        if (!moved && p.Settled?.Width == p.ScreenWidth && _env.Displays.WidthOf(id) == p.ScreenWidth) return;
-        string what = moved ? $"变成了 {look.Frame.Short}" : $"该用 {p.ScreenWidth} 宽这一档";
+        bool scaleDrifted = _env.Displays.NeedsScaleRestore(id, p.ScreenWidth);
+        if (!moved && !scaleDrifted && p.Settled?.Width == p.ScreenWidth && _env.Displays.WidthOf(id) == p.ScreenWidth) return;
+        string what = moved
+            ? $"变成了 {look.Frame.Short}"
+            : (scaleDrifted ? "缩放偏离目标档位" : $"该用 {p.ScreenWidth} 宽这一档");
         Log.Info($"{reason}，{p.Window.Label} {what}，重新铺满");
         await FillAsync(p, id);
         SetPlacement(p);

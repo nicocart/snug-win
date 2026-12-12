@@ -29,6 +29,7 @@ public interface IPhoneDisplays
     Task<bool> TryReactivateAsync(uint displayId, int width, CancellationToken ct = default) => Task.FromResult(false);
     bool IsRemoteExclusiveDisplayActive() => false;
     int? WidthOf(uint displayId);
+    bool NeedsScaleRestore(uint displayId, int width) => false;
     Task SetWidthAsync(uint displayId, int width, CancellationToken ct = default);
     RectD? BoundsOf(uint displayId);
     RectD? WindowAreaOf(uint displayId);

@@ -648,6 +648,12 @@ public sealed class PhoneDesk
         if (on == _remote) return;
         _remote = on;
         if (!on) SettleDisplays();
+        else if (_display is { } cur
+            && _core.Wanted
+            && !_core.State.Dismissed
+            && _core.State.ScreenPhase == PhoneScreenPhase.Ready
+            && _env.Displays.NeedsScaleRestore(cur.Id, _touch?.WantedWidth ?? _core.CurrentScreenFit.BaseWidth))
+            _ = _lane.Run(RecheckAsync);
     }
 
     public void SettleDisplays()
@@ -1152,18 +1158,33 @@ public sealed class PhoneDesk
         }
     }
 
-    private Task RecheckAsync()
+    private async Task RecheckAsync()
     {
-        if (_circuitBreakerTripped) return Task.CompletedTask;
+        if (_circuitBreakerTripped) return;
         if (_core.Wanted && !_core.State.Dismissed)
         {
             if (_display is null && _core.State.ScreenPhase == PhoneScreenPhase.Suspended)
-                return ReconcileDisplayAsync();
+            {
+                await ReconcileDisplayAsync();
+                return;
+            }
             if (_display is { } current
                 && (!_env.Displays.IsAttachedToDesktop(current.Id) || _core.State.ScreenPhase == PhoneScreenPhase.Suspended))
-                return RecoverOfflineDisplayAsync();
+            {
+                await RecoverOfflineDisplayAsync();
+                return;
+            }
         }
-        return _mode.RecheckAsync();
+        await _mode.RecheckAsync();
+        if (_display is { } active
+            && _core.Wanted
+            && !_core.State.Dismissed
+            && _core.State.ScreenPhase == PhoneScreenPhase.Ready)
+        {
+            int targetWidth = _touch?.WantedWidth ?? _core.CurrentScreenFit.BaseWidth;
+            if (_env.Displays.NeedsScaleRestore(active.Id, targetWidth))
+                await _core.SwitchWidthAsync(active.Id, targetWidth);
+        }
     }
 
     private async Task OpenWindowAsync(AppInfo app, int? newWindowIn)

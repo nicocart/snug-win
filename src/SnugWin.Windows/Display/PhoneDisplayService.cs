@@ -734,6 +734,18 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
     }
 
     public int? WidthOf(uint displayId) => Confirmed(displayId)?.Width;
+
+    public bool NeedsScaleRestore(uint displayId, int width)
+    {
+        if (!_ready.TryGetValue(displayId, out var screen) || _topology.Online(screen.Target) is not { } mon)
+            return false;
+        var (pw, ph) = screen.Fit.PixelSize(width);
+        if (mon.Mode.Width != pw || mon.Mode.Height != ph)
+            return false;
+        int? expected = mon.ResolveDpiScalePercent(screen.Fit.TargetDpiPercent(width));
+        return expected is not null && mon.Mode.DpiScalePercent != expected;
+    }
+
     public RectD? BoundsOf(uint displayId) => Confirmed(displayId)?.Monitor.Bounds;
 
     public RectD? WindowAreaOf(uint displayId) =>
