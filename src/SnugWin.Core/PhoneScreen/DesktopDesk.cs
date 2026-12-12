@@ -219,7 +219,20 @@ internal sealed class DesktopDesk : IDeskMode
     }
 
     public Task MatchWidthAsync() => Task.CompletedTask;
-    public Task RecheckAsync() => Task.CompletedTask;
+
+    public Task RecheckAsync()
+    {
+        if (_core.DisplayId is not { } id
+            || !_core.Wanted
+            || _core.State.Dismissed
+            || _core.State.ScreenPhase != PhoneScreenPhase.Ready)
+            return Task.CompletedTask;
+        int targetWidth = _core.CurrentScreenFit.BaseWidth;
+        return _core.ShouldRestoreScale(id, targetWidth)
+            ? _core.SwitchWidthAsync(id, targetWidth)
+            : Task.CompletedTask;
+    }
+
     public Task RefitAsync() => Task.CompletedTask;
 
     public async Task RecoverLeftoverAsync()

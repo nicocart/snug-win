@@ -21,12 +21,14 @@ internal sealed class DeskCore
 {
     internal const double SettleDelay = 0.3;
     internal const double UnshownConfirm = 1.0;
+    internal const double ScaleRestoreFailureCooldown = 30.0;
 
     private readonly object _workLock = new();
     private PhoneDeskState _state;
     private int _issued;
     private readonly List<(DeskTicket Ticket, DeskWork Work)> _queued = new();
     private DeskWork? _running;
+    private double? _scaleRestoreCooldownUntil;
 
     public string ScreenId { get; }
     public string ScreenName { get; set; }
@@ -185,20 +187,31 @@ internal sealed class DeskCore
         return id;
     }
 
+    internal bool IsScaleRestoreCoolingDown =>
+        _scaleRestoreCooldownUntil is { } until && Timeline.Now < until;
+
+    internal void ResetScaleRestoreCooldown() => _scaleRestoreCooldownUntil = null;
+
+    internal bool ShouldRestoreScale(uint id, int width) =>
+        !IsScaleRestoreCoolingDown && Displays.NeedsScaleRestore(id, width);
+
     public async Task<bool> SwitchWidthAsync(uint id, int width)
     {
         bool widthMatches = Displays.WidthOf(id) == width;
-        bool scaleDrifted = Displays.NeedsScaleRestore(id, width);
+        bool scaleDrifted = widthMatches && ShouldRestoreScale(id, width);
         if (widthMatches && !scaleDrifted) return true;
         try
         {
-            if (widthMatches && scaleDrifted)
+            if (scaleDrifted)
                 Log.Info($"检测到虚拟屏 #{id} 缩放偏离目标档位，正在自动恢复");
             await Displays.SetWidthAsync(id, width);
+            _scaleRestoreCooldownUntil = null;
             return true;
         }
         catch (PhoneScreenException ex)
         {
+            if (scaleDrifted)
+                _scaleRestoreCooldownUntil = Timeline.Now + ScaleRestoreFailureCooldown;
             Log.Warn($"虚拟屏 #{id} 切换 {width} 宽失败：{ex.Message}");
             return false;
         }

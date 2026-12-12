@@ -647,13 +647,27 @@ public sealed class PhoneDesk
     {
         if (on == _remote) return;
         _remote = on;
-        if (!on) SettleDisplays();
-        else if (_display is { } cur
-            && _core.Wanted
-            && !_core.State.Dismissed
-            && _core.State.ScreenPhase == PhoneScreenPhase.Ready
-            && _env.Displays.NeedsScaleRestore(cur.Id, _touch?.WantedWidth ?? _core.CurrentScreenFit.BaseWidth))
-            _ = _lane.Run(RecheckAsync);
+        if (!on)
+        {
+            SettleDisplays();
+            return;
+        }
+        _ = _lane.Run(RecheckOnRemoteEnterAsync);
+    }
+
+    private async Task RecheckOnRemoteEnterAsync()
+    {
+        _core.ResetScaleRestoreCooldown();
+        if (!_remote
+            || _circuitBreakerTripped
+            || _display is not { } cur
+            || !_core.Wanted
+            || _core.State.Dismissed
+            || _core.State.ScreenPhase != PhoneScreenPhase.Ready)
+            return;
+        int targetWidth = _touch?.WantedWidth ?? _core.CurrentScreenFit.BaseWidth;
+        if (_core.ShouldRestoreScale(cur.Id, targetWidth))
+            await RecheckAsync();
     }
 
     public void SettleDisplays()
@@ -771,6 +785,7 @@ public sealed class PhoneDesk
     {
         _display = next;
         _core.DisplayId = next?.Id;
+        _core.ResetScaleRestoreCooldown();
     }
 
     private Task ReconcileDisplayAsync()
@@ -1176,15 +1191,6 @@ public sealed class PhoneDesk
             }
         }
         await _mode.RecheckAsync();
-        if (_display is { } active
-            && _core.Wanted
-            && !_core.State.Dismissed
-            && _core.State.ScreenPhase == PhoneScreenPhase.Ready)
-        {
-            int targetWidth = _touch?.WantedWidth ?? _core.CurrentScreenFit.BaseWidth;
-            if (_env.Displays.NeedsScaleRestore(active.Id, targetWidth))
-                await _core.SwitchWidthAsync(active.Id, targetWidth);
-        }
     }
 
     private async Task OpenWindowAsync(AppInfo app, int? newWindowIn)

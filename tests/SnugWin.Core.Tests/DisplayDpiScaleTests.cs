@@ -238,4 +238,48 @@ public sealed class DisplayDpiScaleTests
         };
         Assert.False(svc.NeedsScaleRestore(id, Fit.BaseWidth));
     }
+
+    [Fact]
+    public async Task NeedsScaleRestore_ReturnsTrueWhenDpiRangeValidButCurrentScaleIsNull()
+    {
+        var rig = WithDpi(4, 100);
+        var svc = rig.Service();
+        uint id = await svc.CreateAsync(Fit);
+
+        int idx = rig.Desktop.FindIndex(m => m.Cherry is not null);
+        Assert.True(idx >= 0);
+        var original = rig.Desktop[idx];
+
+        rig.Desktop[idx] = original with
+        {
+            Mode = original.Mode with { DpiScalePercent = null }
+        };
+        Assert.True(svc.NeedsScaleRestore(id, Fit.BaseWidth));
+
+        await svc.SetWidthAsync(id, Fit.BaseWidth);
+        Assert.Equal(200, rig.Desktop[idx].Mode.DpiScalePercent);
+        Assert.False(svc.NeedsScaleRestore(id, Fit.BaseWidth));
+    }
+
+    [Fact]
+    public async Task NeedsScaleRestore_ReturnsTrueWhenCurrentScaleExceedsMaxSupportedStep()
+    {
+        var rig = WithDpi(3, 100);
+        var svc = rig.Service();
+        uint id = await svc.CreateAsync(Fit);
+
+        int idx = rig.Desktop.FindIndex(m => m.Cherry is not null);
+        Assert.True(idx >= 0);
+        var original = rig.Desktop[idx];
+
+        rig.Desktop[idx] = original with
+        {
+            Mode = original.Mode with { DpiScalePercent = 400 }
+        };
+        Assert.True(svc.NeedsScaleRestore(id, Fit.BaseWidth));
+
+        await svc.SetWidthAsync(id, Fit.BaseWidth);
+        Assert.Equal(175, rig.Desktop[idx].Mode.DpiScalePercent);
+        Assert.False(svc.NeedsScaleRestore(id, Fit.BaseWidth));
+    }
 }

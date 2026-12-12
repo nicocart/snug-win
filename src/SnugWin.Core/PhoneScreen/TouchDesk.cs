@@ -15,6 +15,7 @@ namespace SnugWin.Core.PhoneScreen;
 internal sealed class TouchDesk : IDeskMode
 {
     private const double ReplaceWait = 10.0;
+    private readonly record struct FillResult(RectD? Frame, int? FailedWidth, bool DisplayFailed);
 
     private readonly DeskCore _core;
     private readonly DeskEnvironment _env;
@@ -164,13 +165,17 @@ internal sealed class TouchDesk : IDeskMode
         }
 
         SetPlacement(next);
-        if (await FillAsync(next, id) is not { } got)
+        var fill = await FillCoreAsync(next, id);
+        if (fill.Frame is not { } got)
         {
-            var notice = await _env.UnreachableAsync(window);
+            DeskNotice notice = fill.DisplayFailed
+                ? new DeskNotice.ScreenNotReady()
+                : await _env.UnreachableAsync(window);
             Log.Warn($"{window.Label} 挪不上触摸屏，放回去");
             SetPlacement(null);
             await _core.PutBackAsync(next.Record, _ledger);
-            await MatchWidthAsync();
+            if (fill.FailedWidth != WantedWidth)
+                await MatchWidthAsync();
             _core.SetNotice(notice);
             return;
         }
@@ -200,11 +205,14 @@ internal sealed class TouchDesk : IDeskMode
         });
     }
 
-    public async Task<RectD?> FillAsync(DeskPlacement p, uint id)
+    public async Task<RectD?> FillAsync(DeskPlacement p, uint id) =>
+        (await FillCoreAsync(p, id)).Frame;
+
+    private async Task<FillResult> FillCoreAsync(DeskPlacement p, uint id)
     {
-        if (!await _core.SwitchWidthAsync(id, p.ScreenWidth)) return null;
-        if (_env.Displays.WindowAreaOf(id, withHomeBar: true) is not { } area) return null;
-        if (await _env.Windows.MoveAsync(p.Window.Key, area) is not { } got) return null;
+        if (!await _core.SwitchWidthAsync(id, p.ScreenWidth)) return new(null, p.ScreenWidth, DisplayFailed: true);
+        if (_env.Displays.WindowAreaOf(id, withHomeBar: true) is not { } area) return new(null, null, DisplayFailed: true);
+        if (await _env.Windows.MoveAsync(p.Window.Key, area) is not { } got) return new(null, null, DisplayFailed: false);
 
         var bounds = _env.Displays.BoundsOf(id) ?? area;
         if (!DeskCore.OriginOnScreen(got, bounds) && _env.Displays.MainArea() is { } mainArea)
@@ -216,14 +224,14 @@ internal sealed class TouchDesk : IDeskMode
                 Math.Min(mainArea.Width, Math.Max(400, got.Width)),
                 Math.Min(mainArea.Height, Math.Max(300, got.Height)));
             _ = await _env.Windows.MoveAsync(p.Window.Key, relay);
-            if (await _env.Windows.MoveAsync(p.Window.Key, area) is not { } retried) return null;
+            if (await _env.Windows.MoveAsync(p.Window.Key, area) is not { } retried) return new(null, null, DisplayFailed: false);
             got = retried;
         }
 
         if (!DeskCore.OriginOnScreen(got, bounds))
         {
             Log.Info($"{p.Window.Label} 原点未能落到目标屏（实际 {got.Short}，目标 {bounds.Short}），放弃放置");
-            return null;
+            return new(null, null, DisplayFailed: false);
         }
 
         p.Settled = (got, p.ScreenWidth);
@@ -242,13 +250,13 @@ internal sealed class TouchDesk : IDeskMode
         SyncMode();
 
         bool placedAtOrigin = Math.Abs(got.MinX - area.MinX) < 2 && Math.Abs(got.MinY - area.MinY) < 2;
-        if (!placedAtOrigin || _env.Displays.WidthOf(id) is not { } current) return got;
+        if (!placedAtOrigin || _env.Displays.WidthOf(id) is not { } current) return new(got, null, DisplayFailed: false);
         int nextWidth = _core.CurrentScreenFit.WidthToFit(got.Size, area.Size, current);
-        if (nextWidth <= current || nextWidth == p.Width) return got;
+        if (nextWidth <= current || nextWidth == p.Width) return new(got, null, DisplayFailed: false);
 
         Log.Info($"{p.Window.Label} 在 {current} 宽铺不满（实际 {got.Short}），换到 {nextWidth} 宽");
         p.Width = nextWidth;
-        return await FillAsync(p, id);
+        return await FillCoreAsync(p, id);
     }
 
     public async Task RevealAsync()
@@ -265,8 +273,8 @@ internal sealed class TouchDesk : IDeskMode
             p.SheetWidth = WidthHolding(look.Sheet);
             SetPlacement(p);
         }
-        await _core.SwitchWidthAsync(id, p.ScreenWidth);
-        await RefillAsync("回到窗口");
+        if (await _core.SwitchWidthAsync(id, p.ScreenWidth))
+            await RefillAsync("回到窗口");
         _listVisible = false;
         SyncMode();
         await _env.Windows.FocusAsync(p.Window.Key);
@@ -274,7 +282,7 @@ internal sealed class TouchDesk : IDeskMode
 
     public Task RecheckAsync()
     {
-        if (_listVisible) return MatchWidthAsync();
+        if (_listVisible || _placement is null) return MatchWidthAsync();
         return RefillAsync("屏幕配置变了");
     }
 
@@ -282,11 +290,15 @@ internal sealed class TouchDesk : IDeskMode
     {
         if (_core.DisplayId is not { } id || _placement is not { } p) return;
         var look = await _env.Windows.LookAsync(p.Window.Key);
-        if (look is null) return;
+        if (look is null)
+        {
+            await _core.SwitchWidthAsync(id, p.ScreenWidth);
+            return;
+        }
         p.SheetWidth = WidthHolding(look.Sheet);
         SetPlacement(p);
         bool moved = p.Settled is null || !look.Frame.Matches(p.Settled.Value.Frame);
-        bool scaleDrifted = _env.Displays.NeedsScaleRestore(id, p.ScreenWidth);
+        bool scaleDrifted = _core.ShouldRestoreScale(id, p.ScreenWidth);
         if (!moved && !scaleDrifted && p.Settled?.Width == p.ScreenWidth && _env.Displays.WidthOf(id) == p.ScreenWidth) return;
         string what = moved
             ? $"变成了 {look.Frame.Short}"

@@ -57,6 +57,7 @@ public sealed class KeepScreensReadyTests : IDisposable
         public int CreateCount { get; private set; }
         public int SetWidthCount { get; private set; }
         public bool ScaleDrifted { get; set; }
+        public bool FailSetWidth { get; set; }
         public bool AlwaysFailCreate { get; set; }
 
         public Task<uint> CreateAsync(ScreenFit fit, CancellationToken ct = default) =>
@@ -94,11 +95,17 @@ public sealed class KeepScreensReadyTests : IDisposable
 
         public bool IsOnline(uint displayId) => ActiveFits.ContainsKey(displayId);
         public int? WidthOf(uint displayId) => Widths.TryGetValue(displayId, out int w) ? w : null;
-        public bool NeedsScaleRestore(uint displayId, int width) => ActiveFits.ContainsKey(displayId) && ScaleDrifted;
+        public bool NeedsScaleRestore(uint displayId, int width) =>
+            ActiveFits.ContainsKey(displayId)
+            && Widths.TryGetValue(displayId, out int currentWidth)
+            && currentWidth == width
+            && ScaleDrifted;
 
         public Task SetWidthAsync(uint displayId, int width, CancellationToken ct = default)
         {
             SetWidthCount++;
+            if (FailSetWidth)
+                throw new PhoneScreenException(PhoneScreenErrorKind.CreateFailed, "DPI restore failed");
             if (ActiveFits.ContainsKey(displayId))
             {
                 Widths[displayId] = width;
@@ -520,6 +527,204 @@ public sealed class KeepScreensReadyTests : IDisposable
         await desk.IdleAsync();
 
         Assert.Equal(1, displays.SetWidthCount);
+        Assert.False(displays.ScaleDrifted);
+
+        await desk.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task PhoneDesk_DisplaysChanged_RestoresDriftedDpiForPlacedTouchWindow()
+    {
+        var displays = new FakeDisplays();
+        var windows = new FakeWindows { MinLogicalWidth = 560 };
+        var timeline = new FakeTimeline();
+
+        var desk = new PhoneDesk(
+            displays,
+            windows,
+            new FakeApps(),
+            _paths,
+            timeline,
+            defaultZoom: 2);
+
+        desk.SetRemote(true);
+        desk.SetWanted(true);
+        await desk.IdleAsync();
+        uint id = desk.State.DisplayId!.Value;
+
+        var winKey = new WindowKey(501, 0x5001);
+        windows.Frames[winKey] = new RectD(40, 40, 800, 600);
+        desk.Pull(new WindowInfo(winKey, "App", "App.exe", "Win"));
+        await desk.IdleAsync();
+
+        Assert.False(desk.State.ListVisible);
+        int widenedWidth = displays.WidthOf(id)!.Value;
+        Assert.True(widenedWidth > ScreenFit.Standard.BaseWidth);
+
+        int before = displays.SetWidthCount;
+        displays.ScaleDrifted = true;
+        desk.DisplaysChanged();
+        await desk.IdleAsync();
+
+        Assert.Equal(before + 1, displays.SetWidthCount);
+        Assert.False(displays.ScaleDrifted);
+        Assert.Equal(widenedWidth, displays.WidthOf(id));
+        Assert.False(desk.State.ListVisible);
+
+        await desk.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task PhoneDesk_DisplaysChanged_CallsSetWidthOnceWhenDpiRestoreFailsInListAndPlacedStates()
+    {
+        var displays = new FakeDisplays();
+        var windows = new FakeWindows();
+        var timeline = new FakeTimeline();
+
+        var listDesk = new PhoneDesk(
+            displays,
+            windows,
+            new FakeApps(),
+            _paths,
+            timeline,
+            defaultZoom: 2,
+            prepared: true);
+
+        listDesk.SetRemote(true);
+        listDesk.SetWanted(true);
+        await listDesk.IdleAsync();
+        Assert.True(listDesk.State.ListVisible);
+
+        displays.ScaleDrifted = true;
+        displays.FailSetWidth = true;
+        listDesk.DisplaysChanged();
+        await listDesk.IdleAsync();
+        Assert.Equal(1, displays.SetWidthCount);
+        await listDesk.ShutdownAsync();
+
+        var placedDisplays = new FakeDisplays();
+        var placedWindows = new FakeWindows { MinLogicalWidth = 560 };
+        var placedDesk = new PhoneDesk(
+            placedDisplays,
+            placedWindows,
+            new FakeApps(),
+            _paths,
+            new FakeTimeline(),
+            defaultZoom: 2);
+
+        placedDesk.SetRemote(true);
+        placedDesk.SetWanted(true);
+        await placedDesk.IdleAsync();
+
+        var winKey = new WindowKey(502, 0x5002);
+        placedWindows.Frames[winKey] = new RectD(40, 40, 800, 600);
+        placedDesk.Pull(new WindowInfo(winKey, "App", "App.exe", "Win"));
+        await placedDesk.IdleAsync();
+        Assert.False(placedDesk.State.ListVisible);
+
+        int beforePlacedFail = placedDisplays.SetWidthCount;
+        placedDisplays.ScaleDrifted = true;
+        placedDisplays.FailSetWidth = true;
+        placedDesk.DisplaysChanged();
+        await placedDesk.IdleAsync();
+        Assert.Equal(beforePlacedFail + 1, placedDisplays.SetWidthCount);
+
+        // RevealAsync after ShowList must not trigger FillAsync -> SwitchWidthAsync twice on failure.
+        placedDisplays.FailSetWidth = false;
+        placedDisplays.ScaleDrifted = false;
+        placedDesk.ShowList();
+        await placedDesk.IdleAsync();
+        Assert.True(placedDesk.State.ListVisible);
+
+        int beforeRevealFail = placedDisplays.SetWidthCount;
+        placedDisplays.FailSetWidth = true;
+        placedDesk.ReturnToPlaced();
+        await placedDesk.IdleAsync();
+        Assert.Equal(beforeRevealFail + 1, placedDisplays.SetWidthCount);
+
+        // PlaceAsync failing on BaseWidth skips redundant MatchWidthAsync and emits ScreenNotReady.
+        var placeDisplays = new FakeDisplays();
+        var placeWindows = new FakeWindows();
+        var placeDesk = new PhoneDesk(
+            placeDisplays,
+            placeWindows,
+            new FakeApps(),
+            _paths,
+            new FakeTimeline(),
+            defaultZoom: 2);
+        placeDesk.SetRemote(true);
+        placeDesk.SetWanted(true);
+        await placeDesk.IdleAsync();
+
+        var placeKey = new WindowKey(503, 0x5003);
+        placeWindows.Frames[placeKey] = new RectD(40, 40, 800, 600);
+        placeDisplays.ScaleDrifted = true;
+        placeDisplays.FailSetWidth = true;
+        placeDesk.Pull(new WindowInfo(placeKey, "App", "App.exe", "Win"));
+        await placeDesk.IdleAsync();
+        Assert.Equal(1, placeDisplays.SetWidthCount);
+        Assert.IsType<DeskNotice.ScreenNotReady>(placeDesk.State.Notice);
+
+        await placedDesk.ShutdownAsync();
+        await placeDesk.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task PhoneDesk_ScaleRestoreFailureCooldown_SkipsUntilExpiredOrRemoteReenter()
+    {
+        var displays = new FakeDisplays();
+        var windows = new FakeWindows();
+        var timeline = new FakeTimeline();
+
+        var desk = new PhoneDesk(
+            displays,
+            windows,
+            new FakeApps(),
+            _paths,
+            timeline,
+            defaultZoom: 2,
+            prepared: true);
+
+        desk.SetWanted(true);
+        await desk.IdleAsync();
+        Assert.Equal(PhoneScreenPhase.Ready, desk.State.ScreenPhase);
+
+        displays.ScaleDrifted = true;
+        displays.FailSetWidth = true;
+
+        desk.DisplaysChanged();
+        await desk.IdleAsync();
+        Assert.Equal(1, displays.SetWidthCount);
+
+        // Repeated display-change notifications within the 30s cooldown skip restore attempts.
+        desk.DisplaysChanged();
+        await desk.IdleAsync();
+        desk.DisplaysChanged();
+        await desk.IdleAsync();
+        Assert.Equal(1, displays.SetWidthCount);
+
+        // Advancing past the 30s cooldown allows a retry (which starts a fresh cooldown on failure).
+        timeline.Now += 30.0;
+        desk.DisplaysChanged();
+        await desk.IdleAsync();
+        Assert.Equal(2, displays.SetWidthCount);
+
+        desk.DisplaysChanged();
+        await desk.IdleAsync();
+        Assert.Equal(2, displays.SetWidthCount);
+
+        // Re-entering remote resets the cooldown immediately and restores DPI.
+        displays.FailSetWidth = false;
+        desk.SetRemote(true);
+        await desk.IdleAsync();
+        Assert.Equal(3, displays.SetWidthCount);
+        Assert.False(displays.ScaleDrifted);
+
+        // A successful restore also clears cooldown so immediate future drift is repaired right away.
+        displays.ScaleDrifted = true;
+        desk.DisplaysChanged();
+        await desk.IdleAsync();
+        Assert.Equal(4, displays.SetWidthCount);
         Assert.False(displays.ScaleDrifted);
 
         await desk.ShutdownAsync();
