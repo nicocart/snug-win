@@ -16,6 +16,9 @@ public sealed class DeskSet
     private readonly Dictionary<string, DeskTicket> _switchTickets = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<ScreenWish> _wishes = new();
     private volatile bool _remote;
+    private PendingBatchRetiring? _pendingBatchRetiring;
+    private bool _batchPersistOwed;
+    private bool _batchSettling;
 
     public event Action? StateChanged;
     public event Action<DeskGone>? Gone;
@@ -84,17 +87,25 @@ public sealed class DeskSet
         _wishes.AddRange(nextWishes);
 
         var nextById = nextWishes.ToDictionary(w => w.Id, StringComparer.OrdinalIgnoreCase);
-        var toRemove = _desks.Keys.Where(id => !nextById.ContainsKey(id)).ToList();
+        var toRemove = _desks.Keys
+            .Where(id => !nextById.ContainsKey(id))
+            .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
+        var leaving = new List<PhoneDesk>();
         foreach (string id in toRemove)
         {
             if (_desks.TryGetValue(id, out var dead))
             {
                 _switchTickets.Remove(id);
                 _desks.Remove(id);
-                _ = dead.ShutdownAsync();
+                dead.PrepareForShutdown();
+                leaving.Add(dead);
             }
         }
+
+        if (leaving.Count > 0)
+            _ = _lane.Run(() => RetireDesksBatchAsync(leaving));
 
         bool needsModeReconcile = false;
         foreach (var wish in nextWishes)
@@ -132,7 +143,9 @@ public sealed class DeskSet
                     sharedLane: _lane,
                     prepared: wish.Prepared,
                     sharedEnv: _env,
-                    zoomGroup: wish.ZoomGroup);
+                    zoomGroup: wish.ZoomGroup,
+                    activeSnugProvider: () => CollectAllActiveSnugDisplayBounds(),
+                    onBeforeAddScreen: AbandonPendingBatchRetiring);
                 desk.StateChanged += _ => StateChanged?.Invoke();
                 desk.Gone += g => Gone?.Invoke(g);
                 desk.TopologyChanging += () => TopologyChanging?.Invoke();
@@ -302,6 +315,36 @@ public sealed class DeskSet
     {
         foreach (var desk in _desks.Values)
             desk.SettleDisplays();
+
+        if ((_pendingBatchRetiring is null && !_batchPersistOwed) || _batchSettling)
+            return;
+
+        _batchSettling = true;
+        _ = _lane.Run(async () =>
+        {
+            try
+            {
+                if (_pendingBatchRetiring is { } r)
+                {
+                    if (r.DisplayIds.Any(_env.Displays.IsOnline)) return;
+                    _pendingBatchRetiring = null;
+                    Log.Info($"撤掉的屏 {string.Join("、", r.DisplayIds.Select(id => $"#{id}"))} 下线了");
+                    await SettleBatchTopologyAsync(r.Before, "撤屏", r.Permanently);
+                }
+
+                if (!_batchPersistOwed || _remote || _desks.Values.Any(d => d.ActiveDisplay is not null && !IsResidentDesk(d.ScreenId)))
+                    return;
+                var others = _env.Displays.OtherDisplays();
+                if (others.Any(o => o.Asleep)) return;
+                _batchPersistOwed = false;
+                foreach (var other in others)
+                    await _env.Displays.SetModeAsync(other.DisplayId, other.Mode, permanently: true);
+            }
+            finally
+            {
+                _batchSettling = false;
+            }
+        });
     }
 
     public void DisplaysChanged()
@@ -416,13 +459,154 @@ public sealed class DeskSet
 
     public async Task ShutdownAsync()
     {
-        var list = _desks.Values.ToList();
+        var leaving = _desks.Values
+            .OrderBy(d => d.ScreenId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
         _desks.Clear();
         _wishes.Clear();
         _switchTickets.Clear();
-        foreach (var desk in list)
-            await desk.ShutdownAsync().ConfigureAwait(false);
+        foreach (var desk in leaving)
+            desk.PrepareForShutdown();
+
+        if (leaving.Count > 0)
+            await _lane.Run(() => RetireDesksBatchAsync(leaving)).ConfigureAwait(false);
+        await _lane.DrainAsync().ConfigureAwait(false);
     }
+
+    private async Task RetireDesksBatchAsync(IReadOnlyList<PhoneDesk> leaving)
+    {
+        foreach (var desk in leaving)
+            await desk.VacateForRemovalAsync();
+
+        var toRetire = new List<(PhoneDesk Desk, uint Id, double BornAt)>();
+        foreach (var desk in leaving)
+        {
+            if (desk.ActiveDisplay is { } active)
+                toRetire.Add((desk, active.Id, active.BornAt));
+        }
+
+        if (toRetire.Count > 0)
+        {
+            double maxWait = 0;
+            foreach (var (_, _, bornAt) in toRetire)
+            {
+                double remaining = PhoneScreenSpec.MinimumLifetime.TotalSeconds - (_env.Timeline.Now - bornAt);
+                if (remaining > maxWait) maxWait = remaining;
+            }
+            if (maxWait > 0)
+                await _env.Timeline.SleepAsync(maxWait);
+
+            var before = await TopologySettler.CaptureSurroundingsAsync(
+                _env,
+                "撤屏",
+                CollectAllActiveSnugDisplayBounds(leaving));
+            TopologyChanging?.Invoke();
+
+            var filteredWindows = new Dictionary<WindowKey, RectD>(before.Windows);
+            var retiredIds = new List<uint>(toRetire.Count);
+            bool allOffline = true;
+
+            foreach (var (desk, displayId, _) in toRetire)
+            {
+                // Use the pre-retirement snapshot bounds rather than live BoundsOf(displayId),
+                // because retiring earlier displays can shift the remaining screens' coordinates.
+                if (before.Snug.TryGetValue(displayId, out var screen))
+                    filteredWindows = ScreenSet.FilterOutDisplay(filteredWindows, screen);
+                if (!await _env.Displays.RetireAsync(displayId))
+                    allOffline = false;
+                desk.ClearActiveDisplayAfterRetire();
+                retiredIds.Add(displayId);
+            }
+
+            before = before with { Windows = filteredWindows };
+            if (_remote) _batchPersistOwed = true;
+
+            string listText = string.Join("、", retiredIds.Select(id => $"#{id}"));
+            if (allOffline)
+            {
+                await SettleBatchTopologyAsync(before, "撤屏", permanently: !_remote);
+                Log.Info($"已撤掉手机屏 {listText}");
+            }
+            else
+            {
+                _pendingBatchRetiring = new PendingBatchRetiring(retiredIds, before, Permanently: !_remote);
+                Log.Info($"手机屏 {listText} 尚未下线，稍后自动善后");
+            }
+        }
+
+        foreach (var desk in leaving)
+            desk.FinalizeRemovedState();
+    }
+
+    private Task SettleBatchTopologyAsync(TopologySurroundings before, string afterWhat, bool permanently)
+    {
+        var extraExcluded = _desks.Values
+            .Select(d => d.PlacedWindowKey)
+            .Where(k => k is not null)
+            .Select(k => k!.Value)
+            .ToHashSet();
+        return TopologySettler.SettleAsync(
+            _env,
+            before,
+            afterWhat,
+            permanently,
+            () => TopologyChanging?.Invoke(),
+            CollectAllActiveSnugBounds,
+            extraExcludedWindows: extraExcluded);
+    }
+
+    private void AbandonPendingBatchRetiring()
+    {
+        if (_pendingBatchRetiring is not { } old) return;
+        _pendingBatchRetiring = null;
+        string listText = string.Join("、", old.DisplayIds.Select(id => $"#{id}"));
+        Log.Warn($"撤掉的屏 {listText} 还没下线就又要加屏，不再等：它们下线时被挪动的窗口、被拨动的屏不会按撤屏前的样子放回");
+    }
+
+    private bool IsResidentDesk(string screenId) =>
+        _wishes.Any(w => string.Equals(w.Id, screenId, StringComparison.OrdinalIgnoreCase) && (w.IsMain || w.Prepared));
+
+    private IReadOnlyDictionary<uint, RectD> CollectAllActiveSnugDisplayBounds(IEnumerable<PhoneDesk>? extraDesks = null)
+    {
+        var map = new Dictionary<uint, RectD>();
+        foreach (var (id, bounds) in _env.Displays.ActiveSnugDisplayBounds())
+            map.TryAdd(id, bounds);
+        foreach (var desk in _desks.Values)
+        {
+            if (desk.ActiveDisplay is { } active && _env.Displays.BoundsOf(active.Id) is { } bounds)
+                map.TryAdd(active.Id, bounds);
+        }
+        if (extraDesks is not null)
+        {
+            foreach (var desk in extraDesks)
+            {
+                if (desk.ActiveDisplay is { } active && _env.Displays.BoundsOf(active.Id) is { } bounds)
+                    map.TryAdd(active.Id, bounds);
+            }
+        }
+        return map;
+    }
+
+    private IReadOnlyList<RectD> CollectAllActiveSnugBounds()
+    {
+        var result = new List<RectD>();
+        foreach (var rect in _env.Displays.ActiveSnugBounds())
+        {
+            if (!result.Contains(rect))
+                result.Add(rect);
+        }
+        foreach (var rect in CollectAllActiveSnugDisplayBounds().Values)
+        {
+            if (!result.Contains(rect))
+                result.Add(rect);
+        }
+        return result;
+    }
+
+    private sealed record PendingBatchRetiring(
+        IReadOnlyList<uint> DisplayIds,
+        TopologySurroundings Before,
+        bool Permanently);
 
     internal async Task IdleAsync()
     {

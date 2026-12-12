@@ -40,6 +40,8 @@ public interface IPhoneDisplays
     IReadOnlyList<OtherDisplay> OtherDisplays();
     Task SetModeAsync(uint displayId, DisplayModeInfo mode, bool permanently, CancellationToken ct = default);
     IReadOnlyList<RectD> ActiveSnugBounds() => Array.Empty<RectD>();
+    IReadOnlyDictionary<uint, RectD> ActiveSnugDisplayBounds() =>
+        new Dictionary<uint, RectD>();
     Task<bool> PlaceDisplaysAsync(IReadOnlyDictionary<uint, PointD> origins, CancellationToken ct = default) =>
         Task.FromResult(false);
 }

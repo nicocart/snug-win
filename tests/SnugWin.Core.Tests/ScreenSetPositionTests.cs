@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using SnugWin.Core.Config;
 using SnugWin.Core.Persistence;
 using SnugWin.Core.PhoneScreen;
+using SnugWin.Windows.Native;
+using SnugWin.Windows.Windows;
 using Xunit;
 
 namespace SnugWin.Core.Tests;
@@ -387,5 +390,314 @@ public sealed class ScreenSetPositionTests : IDisposable
         Assert.Equal(shiftedExt, displays.Others[5].Bounds);
         Assert.Equal(["snapshot", "retire 101", "restore"], journal);
         Assert.Equal(new RectD(2240, 100, 800, 600), windows.Frames[browser]);
+    }
+
+    private sealed class FakeBatchDisplays : IPhoneDisplays
+    {
+        private readonly List<string> _journal;
+        private uint _nextId = 200;
+
+        public FakeBatchDisplays(List<string> journal) => _journal = journal;
+
+        public Dictionary<uint, RectD> ActiveBounds { get; } = new();
+        public Dictionary<uint, ScreenFit> Fits { get; } = new();
+        public Dictionary<uint, int> Widths { get; } = new();
+        public HashSet<uint> PendingOfflineIds { get; } = new();
+        public Dictionary<uint, OtherDisplay> Others { get; } = new();
+        public Action<uint>? OnRetire { get; set; }
+        public Func<uint, bool>? RetireReturnsOffline { get; set; }
+
+        public Task<uint> CreateAsync(ScreenFit fit, CancellationToken ct = default) =>
+            CreateAsync(fit, null, ct);
+
+        public Task<uint> CreateAsync(ScreenFit fit, string? displayName, CancellationToken ct = default)
+        {
+            uint id = _nextId++;
+            Fits[id] = fit;
+            Widths[id] = fit.BaseWidth;
+            double x = 3000 + (id - 200) * 1500;
+            ActiveBounds[id] = new RectD(x, 0, 1080, 1900);
+            return Task.FromResult(id);
+        }
+
+        public Task<bool> ReshapeAsync(uint displayId, ScreenFit fit, CancellationToken ct = default)
+        {
+            if (!ActiveBounds.ContainsKey(displayId)) return Task.FromResult(false);
+            Fits[displayId] = fit;
+            Widths[displayId] = fit.BaseWidth;
+            return Task.FromResult(true);
+        }
+
+        public ScreenFit? FitOf(uint displayId) => Fits.TryGetValue(displayId, out var f) ? f : null;
+
+        public Task<bool> RetireAsync(uint displayId, CancellationToken ct = default)
+        {
+            _journal.Add($"retire {displayId}");
+            ActiveBounds.Remove(displayId);
+            Fits.Remove(displayId);
+            Widths.Remove(displayId);
+            bool offline = RetireReturnsOffline?.Invoke(displayId) ?? true;
+            if (!offline)
+                PendingOfflineIds.Add(displayId);
+            OnRetire?.Invoke(displayId);
+            return Task.FromResult(offline);
+        }
+
+        public bool IsOnline(uint displayId) =>
+            ActiveBounds.ContainsKey(displayId) || PendingOfflineIds.Contains(displayId);
+
+        public int? WidthOf(uint displayId) => Widths.TryGetValue(displayId, out int w) ? w : null;
+
+        public Task SetWidthAsync(uint displayId, int width, CancellationToken ct = default)
+        {
+            if (ActiveBounds.ContainsKey(displayId)) Widths[displayId] = width;
+            return Task.CompletedTask;
+        }
+
+        public RectD? BoundsOf(uint displayId) => ActiveBounds.TryGetValue(displayId, out var b) ? b : null;
+        public RectD? WindowAreaOf(uint displayId) => BoundsOf(displayId);
+
+        public RectD? MainArea() =>
+            Others.TryGetValue(1, out var main) ? main.Bounds : new RectD(0, 0, 1512, 982);
+
+        public IReadOnlyList<OtherDisplay> OtherDisplays() =>
+            Others.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToList();
+
+        public Task SetModeAsync(uint displayId, DisplayModeInfo mode, bool permanently, CancellationToken ct = default)
+        {
+            if (Others.TryGetValue(displayId, out var d))
+                Others[displayId] = d with { Mode = mode };
+            return Task.CompletedTask;
+        }
+
+        public IReadOnlyList<RectD> ActiveSnugBounds() =>
+            ActiveBounds.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToList();
+
+        public IReadOnlyDictionary<uint, RectD> ActiveSnugDisplayBounds() =>
+            new Dictionary<uint, RectD>(ActiveBounds);
+
+        public Task<bool> PlaceDisplaysAsync(IReadOnlyDictionary<uint, PointD> origins, CancellationToken ct = default)
+        {
+            _journal.Add($"place {string.Join(",", origins.Keys.OrderBy(k => k).Select(k => $"#{k}"))}");
+            foreach (var (id, origin) in origins)
+            {
+                if (Others.TryGetValue(id, out var d))
+                    Others[id] = d with { Bounds = new RectD(origin.X, origin.Y, d.Bounds.Width, d.Bounds.Height) };
+            }
+            return Task.FromResult(true);
+        }
+    }
+
+    private static ScreenWish MakeTouchWish(string id, string name) =>
+        new(id, name, PhoneChoice.Standard, ScreenOrientation.Portrait, ScreenFit.Standard, ScreenBehavior.Touch);
+
+    [Fact]
+    public async Task BatchRetire_UsesSnapshotBoundsNotShiftedLiveBounds()
+    {
+        var journal = new List<string>();
+        var displays = new FakeBatchDisplays(journal);
+        var windows = new FakeWindows(journal);
+        var desks = new DeskSet(displays, windows, new FakeApps(), _paths, new FakeTimeline());
+
+        var main = new RectD(0, 0, 1512, 982);
+        var extHome = new RectD(1512, 0, 1200, 900);
+        displays.Others[1] = MakeOther(1, main, MainMode);
+        displays.Others[2] = MakeOther(2, extHome);
+
+        desks.SetRemote(true);
+        desks.SetWishes([MakeTouchWish("screenA", "Screen A"), MakeTouchWish("screenB", "Screen B")]);
+        await desks.IdleAsync();
+        journal.Clear();
+
+        uint idA = desks.StateOf("screenA")!.DisplayId!.Value;
+        uint idB = desks.StateOf("screenB")!.DisplayId!.Value;
+        Assert.Equal(200u, idA);
+        Assert.Equal(201u, idB);
+
+        var strayOnB = new WindowKey(30, 0x301);
+        windows.Frames[strayOnB] = new RectD(4700, 200, 500, 400);
+        var extWin = new WindowKey(40, 0x401);
+        var extWinHome = new RectD(1600, 100, 600, 500);
+        windows.Frames[extWin] = extWinHome;
+
+        displays.OnRetire = retiredId =>
+        {
+            if (retiredId == idA)
+            {
+                // Retiring A shifts remaining B onto extHome's coordinates while OS moves extWin and strayOnB.
+                displays.ActiveBounds[idB] = extHome;
+                windows.Frames[strayOnB] = new RectD(100, 100, 500, 400);
+                displays.Others[2] = MakeOther(2, extHome.OffsetBy(0, 300));
+                windows.Frames[extWin] = extWinHome.OffsetBy(0, 300);
+            }
+        };
+
+        desks.SetWishes(Array.Empty<ScreenWish>());
+        await desks.IdleAsync();
+
+        // extWin must NOT be filtered out by B's shifted live bounds, and strayOnB must NOT be moved back off-screen.
+        Assert.Equal(extWinHome, windows.Frames[extWin]);
+        Assert.Equal(new RectD(100, 100, 500, 400), windows.Frames[strayOnB]);
+        Assert.Equal(extHome, displays.Others[2].Bounds);
+        Assert.Equal(["snapshot", "retire 200", "retire 201", "place #2", "restore"], journal);
+    }
+
+    [Fact]
+    public async Task BatchRetire_VacatesAllLeavingDesksFirstAndRestoresPhysicalDisplayWithoutYielding()
+    {
+        var journal = new List<string>();
+        var displays = new FakeBatchDisplays(journal);
+        var windows = new FakeWindows(journal);
+        var desks = new DeskSet(displays, windows, new FakeApps(), _paths, new FakeTimeline());
+
+        var main = new RectD(0, 0, 1512, 982);
+        var extHome = new RectD(1512, 0, 1920, 1080);
+        displays.Others[1] = MakeOther(1, main, MainMode);
+        displays.Others[5] = MakeOther(5, extHome);
+
+        desks.SetRemote(true);
+        desks.SetWishes([MakeTouchWish("screenA", "Screen A"), MakeTouchWish("screenB", "Screen B")]);
+        await desks.IdleAsync();
+
+        uint idB = desks.StateOf("screenB")!.DisplayId!.Value;
+        // Place screenB at extHome while external display #5 was pushed right.
+        displays.ActiveBounds[idB] = new RectD(1512, 0, 1080, 1900);
+
+        var placedKey = new WindowKey(55, 0x550);
+        var placedOrig = new RectD(100, 100, 600, 500);
+        windows.Frames[placedKey] = placedOrig;
+        desks.Pull("screenB", new WindowInfo(placedKey, "Editor", "editor.exe", "notes"));
+        await desks.IdleAsync();
+        Assert.NotEqual(placedOrig, windows.Frames[placedKey]);
+        journal.Clear();
+
+        displays.OnRetire = retiredId =>
+        {
+            if (retiredId == 200u)
+                displays.Others[5] = MakeOther(5, extHome.OffsetBy(1920, 0));
+        };
+
+        await desks.ShutdownAsync();
+
+        // screenB's placed window was vacated before retiring screenA; both displays retired before restoring #5.
+        Assert.Equal(placedOrig, windows.Frames[placedKey]);
+        Assert.Equal(extHome, displays.Others[5].Bounds);
+        Assert.Equal(["snapshot", "retire 200", "retire 201", "place #5", "restore"], journal);
+    }
+
+    [Fact]
+    public async Task SingleRetire_WhenSiblingSnugScreenSurvivesAndShifts_PreservesSiblingWindow()
+    {
+        var journal = new List<string>();
+        var displays = new FakeBatchDisplays(journal);
+        var windows = new FakeWindows(journal);
+        var desks = new DeskSet(displays, windows, new FakeApps(), _paths, new FakeTimeline());
+
+        displays.Others[1] = MakeOther(1, new RectD(0, 0, 1512, 982), MainMode);
+
+        desks.SetRemote(true);
+        desks.SetWishes([MakeTouchWish("screenA", "Screen A"), MakeTouchWish("screenB", "Screen B")]);
+        await desks.IdleAsync();
+
+        uint idA = desks.StateOf("screenA")!.DisplayId!.Value;
+        uint idB = desks.StateOf("screenB")!.DisplayId!.Value;
+        var winOnB = new WindowKey(66, 0x660);
+        var winBefore = new RectD(4700, 200, 500, 400);
+        windows.Frames[winOnB] = winBefore;
+
+        displays.OnRetire = retiredId =>
+        {
+            if (retiredId == idA)
+            {
+                // Surviving sibling screenB and its window shift left together when screenA retires.
+                displays.ActiveBounds[idB] = displays.ActiveBounds[idB].OffsetBy(-1500, 0);
+                windows.Frames[winOnB] = winBefore.OffsetBy(-1500, 0);
+            }
+        };
+
+        desks.DismissScreen("screenA");
+        await desks.IdleAsync();
+
+        // Snapshot captured sibling screenB's old bounds, so Following translates winOnB cleanly instead of pulling it off-screen.
+        Assert.Equal(winBefore.OffsetBy(-1500, 0), windows.Frames[winOnB]);
+    }
+
+    [Fact]
+    public async Task BatchRetire_DelayedOffline_SettlesOnceAllDisplaysGoOffline()
+    {
+        var journal = new List<string>();
+        var displays = new FakeBatchDisplays(journal);
+        var windows = new FakeWindows(journal);
+        var desks = new DeskSet(displays, windows, new FakeApps(), _paths, new FakeTimeline());
+
+        var main = new RectD(0, 0, 1512, 982);
+        var extHome = new RectD(1512, 0, 1920, 1080);
+        displays.Others[1] = MakeOther(1, main, MainMode);
+        displays.Others[5] = MakeOther(5, extHome);
+
+        desks.SetRemote(true);
+        desks.SetWishes([MakeTouchWish("screenA", "Screen A"), MakeTouchWish("screenB", "Screen B")]);
+        await desks.IdleAsync();
+        journal.Clear();
+
+        var extWin = new WindowKey(77, 0x770);
+        var extWinHome = new RectD(1712, 100, 800, 600);
+        windows.Frames[extWin] = extWinHome;
+
+        displays.RetireReturnsOffline = _ => false;
+        displays.OnRetire = retiredId =>
+        {
+            if (retiredId == 200u)
+            {
+                displays.Others[5] = MakeOther(5, extHome.OffsetBy(1920, 0));
+                windows.Frames[extWin] = extWinHome.OffsetBy(1920, 0);
+            }
+        };
+
+        desks.SetWishes(Array.Empty<ScreenWish>());
+        await desks.IdleAsync();
+
+        // Neither display is offline yet: nothing restored prematurely.
+        Assert.Equal(["snapshot", "retire 200", "retire 201"], journal);
+        Assert.Equal(extHome.OffsetBy(1920, 0), displays.Others[5].Bounds);
+
+        // First display goes offline, second still online: still waiting.
+        displays.PendingOfflineIds.Remove(200u);
+        desks.SettleDisplays();
+        await desks.IdleAsync();
+        Assert.Equal(["snapshot", "retire 200", "retire 201"], journal);
+
+        // Second display goes offline: now batch settles once and restores #5 and extWin.
+        displays.PendingOfflineIds.Remove(201u);
+        desks.SettleDisplays();
+        await desks.IdleAsync();
+        Assert.Equal(extHome, displays.Others[5].Bounds);
+        Assert.Equal(extWinHome, windows.Frames[extWin]);
+        Assert.Equal(["snapshot", "retire 200", "retire 201", "place #5", "restore"], journal);
+    }
+
+    [Fact]
+    public void WindowService_ShouldRestoreWindow_RejectsRecycledHiddenIconicAndCloakedWindows()
+    {
+        const int dwmCloakedApp = 0x00000001;
+        const int dwmCloakedInherited = 0x00000004;
+
+        Assert.True(WindowService.ShouldRestoreWindow(
+            exists: true, actualPid: 4242, expectedPid: 4242, isVisible: true, isIconic: false, cloakedFlags: 0));
+
+        Assert.False(WindowService.ShouldRestoreWindow(
+            exists: false, actualPid: 4242, expectedPid: 4242, isVisible: true, isIconic: false, cloakedFlags: 0));
+        Assert.False(WindowService.ShouldRestoreWindow(
+            exists: true, actualPid: 9999, expectedPid: 4242, isVisible: true, isIconic: false, cloakedFlags: 0));
+        Assert.False(WindowService.ShouldRestoreWindow(
+            exists: true, actualPid: 4242, expectedPid: 4242, isVisible: false, isIconic: false, cloakedFlags: 0));
+        Assert.False(WindowService.ShouldRestoreWindow(
+            exists: true, actualPid: 4242, expectedPid: 4242, isVisible: true, isIconic: true, cloakedFlags: 0));
+        Assert.False(WindowService.ShouldRestoreWindow(
+            exists: true, actualPid: 4242, expectedPid: 4242, isVisible: true, isIconic: false, cloakedFlags: dwmCloakedApp));
+        Assert.False(WindowService.ShouldRestoreWindow(
+            exists: true, actualPid: 4242, expectedPid: 4242, isVisible: true, isIconic: false, cloakedFlags: Win32.DWM_CLOAKED_SHELL));
+        Assert.False(WindowService.ShouldRestoreWindow(
+            exists: true, actualPid: 4242, expectedPid: 4242, isVisible: true, isIconic: false, cloakedFlags: dwmCloakedInherited));
     }
 }

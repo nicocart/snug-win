@@ -279,7 +279,7 @@ public sealed class WindowService : IWindowControl
         {
             if (except is { } ex && key == ex) continue;
             var hwnd = (IntPtr)key.Handle;
-            if (!Win32.IsWindow(hwnd) || Win32.IsIconic(hwnd)) continue;
+            if (!IsWindowOnScreen(hwnd, key.Pid)) continue;
             if (!TryGetVisibleBounds(hwnd, out var now) || now.Matches(saved)) continue;
             var got = await MoveAsync(key, saved).ConfigureAwait(false);
             Log.Info($"恢复窗口 {key}：{now.Short} -> {saved.Short}（实际 {got?.Short ?? "?"}）");
@@ -446,12 +446,26 @@ public sealed class WindowService : IWindowControl
         return true;
     }
 
+    internal static bool ShouldRestoreWindow(
+        bool exists,
+        int actualPid,
+        int expectedPid,
+        bool isVisible,
+        bool isIconic,
+        int cloakedFlags) =>
+        exists && actualPid == expectedPid && isVisible && !isIconic && cloakedFlags == 0;
+
     private static bool IsWindowOnScreen(IntPtr hwnd, int expectedPid)
     {
         if (!Win32.IsWindow(hwnd)) return false;
         Win32.GetWindowThreadProcessId(hwnd, out int pid);
-        if (pid != expectedPid) return false;
-        return Win32.IsWindowVisible(hwnd) && !Win32.IsIconic(hwnd) && !IsCloaked(hwnd);
+        return ShouldRestoreWindow(
+            exists: true,
+            actualPid: pid,
+            expectedPid: expectedPid,
+            isVisible: Win32.IsWindowVisible(hwnd),
+            isIconic: Win32.IsIconic(hwnd),
+            cloakedFlags: GetCloakedFlags(hwnd));
     }
 
     private static int GetCloakedFlags(IntPtr hwnd)

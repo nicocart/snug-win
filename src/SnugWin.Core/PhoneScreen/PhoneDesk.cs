@@ -16,7 +16,6 @@ namespace SnugWin.Core.PhoneScreen;
 public sealed class PhoneDesk
 {
     private const double RecheckDelay = 1.5;
-    private const double TopologySettle = 1.0;
     private static readonly double[] RetryDelays = [5, 15, 30];
     private const double WindowPoll = 0.1;
     private const double LaunchWait = 30.0;
@@ -33,6 +32,8 @@ public sealed class PhoneDesk
     private readonly DeskEnvironment _env;
     private readonly DeskCore _core;
     private readonly SerialLane _lane;
+    private readonly Func<IReadOnlyDictionary<uint, RectD>>? _activeSnugProvider;
+    private readonly Action? _onBeforeAddScreen;
 
     private IDeskMode _mode;
     private TouchDesk? _touch => _mode as TouchDesk;
@@ -92,8 +93,12 @@ public sealed class PhoneDesk
         JsonFileStore<LeftBehindBook>? sharedLeftBehindFile = null,
         bool prepared = false,
         DeskEnvironment? sharedEnv = null,
-        ZoomGroup? zoomGroup = null)
+        ZoomGroup? zoomGroup = null,
+        Func<IReadOnlyDictionary<uint, RectD>>? activeSnugProvider = null,
+        Action? onBeforeAddScreen = null)
     {
+        _activeSnugProvider = activeSnugProvider;
+        _onBeforeAddScreen = onBeforeAddScreen;
         var effectiveTimeline = timeline ?? new SystemTimeline();
         var effectiveFit = fit ?? ScreenFit.Standard;
         string effectiveId = screenId ?? Config.ScreenConfig.LegacyPhoneId;
@@ -754,9 +759,45 @@ public sealed class PhoneDesk
 
     public async Task ShutdownAsync()
     {
+        PrepareForShutdown();
+        await _lane.Run(ReconcileDisplayAsync);
+    }
+
+    internal (uint Id, double BornAt)? ActiveDisplay => _display;
+
+    internal void PrepareForShutdown()
+    {
         _core.Wanted = false;
         CancelRetry();
-        await _lane.Run(ReconcileDisplayAsync);
+    }
+
+    internal async Task VacateForRemovalAsync(bool resetRebuildBudget = true)
+    {
+        _offlineSince = null;
+        _offlineAttempts = 0;
+        _offlineRetryAt = 0;
+        if (resetRebuildBudget) _offlineRebuildUsed = false;
+
+        await _mode.VacateAsync();
+        if (Behavior == ScreenBehavior.Desktop)
+            await _core.EvacuateStrayWindowsAsync(_mode.Held);
+    }
+
+    internal void ClearActiveDisplayAfterRetire() => SetDisplay(null);
+
+    internal void FinalizeRemovedState()
+    {
+        foreach (var cts in _watches.Values) cts.Cancel();
+        _watches.Clear();
+
+        _core.State = _core.State with
+        {
+            ScreenPhase = PhoneScreenPhase.Off,
+            DisplayId = null,
+            Notice = null,
+            Quitting = new HashSet<int>(),
+            Closing = new HashSet<WindowKey>()
+        };
     }
 
     internal async Task IdleAsync()
@@ -885,6 +926,7 @@ public sealed class PhoneDesk
             _retiring = null;
             Log.Warn($"上一块虚拟屏 #{old.Id} 还没下线就又要加屏，放弃旧的善后记录");
         }
+        _onBeforeAddScreen?.Invoke();
         var before = await CaptureSurroundingsAsync("加屏");
         TopologyChanging?.Invoke();
         try
@@ -959,26 +1001,9 @@ public sealed class PhoneDesk
 
     private async Task RemoveScreenAsync(bool resetRebuildBudget = true)
     {
-        _offlineSince = null;
-        _offlineAttempts = 0;
-        _offlineRetryAt = 0;
-        if (resetRebuildBudget) _offlineRebuildUsed = false;
-
-        await _mode.VacateAsync();
-        if (Behavior == ScreenBehavior.Desktop)
-            await _core.EvacuateStrayWindowsAsync(_mode.Held);
+        await VacateForRemovalAsync(resetRebuildBudget);
         await RetireDisplayAsync();
-        foreach (var cts in _watches.Values) cts.Cancel();
-        _watches.Clear();
-
-        _core.State = _core.State with
-        {
-            ScreenPhase = PhoneScreenPhase.Off,
-            DisplayId = null,
-            Notice = null,
-            Quitting = new HashSet<int>(),
-            Closing = new HashSet<WindowKey>()
-        };
+        FinalizeRemovedState();
     }
 
     internal async Task EndSessionKeepScreenAsync()
@@ -1008,22 +1033,13 @@ public sealed class PhoneDesk
         if (age < PhoneScreenSpec.MinimumLifetime.TotalSeconds)
             await _env.Timeline.SleepAsync(PhoneScreenSpec.MinimumLifetime.TotalSeconds - age);
 
-        var goneBounds = _env.Displays.BoundsOf(d.Id);
         var before = await CaptureSurroundingsAsync("撤屏");
         TopologyChanging?.Invoke();
         bool offline = await _env.Displays.RetireAsync(d.Id);
         SetDisplay(null);
 
-        if (goneBounds is { } screen)
-        {
-            var filtered = new Dictionary<WindowKey, RectD>();
-            foreach (var kv in before.Windows)
-            {
-                if (!screen.Contains(kv.Value.Center))
-                    filtered[kv.Key] = kv.Value;
-            }
-            before = before with { Windows = filtered };
-        }
+        if (before.Snug.TryGetValue(d.Id, out var screen))
+            before = before with { Windows = ScreenSet.FilterOutDisplay(before.Windows, screen) };
 
         if (_remote) _persistOwed = true;
         var pending = new Retiring(d.Id, before, !_remote);
@@ -1039,93 +1055,46 @@ public sealed class PhoneDesk
         }
     }
 
-    private async Task<Surroundings> CaptureSurroundingsAsync(string beforeWhat)
+    private Task<TopologySurroundings> CaptureSurroundingsAsync(string beforeWhat) =>
+        TopologySettler.CaptureSurroundingsAsync(_env, beforeWhat, CollectKnownSnugDisplayBounds());
+
+    private Task SettleAsync(TopologySurroundings before, string afterWhat, bool permanently) =>
+        TopologySettler.SettleAsync(
+            _env,
+            before,
+            afterWhat,
+            permanently,
+            () => TopologyChanging?.Invoke(),
+            CollectActiveSnugBounds,
+            singleExcept: _touch?.PlacedWindowKey);
+
+    private IReadOnlyDictionary<uint, RectD> CollectKnownSnugDisplayBounds()
     {
-        var others = _env.Displays.OtherDisplays();
-        Log.Info($"{beforeWhat}前别的屏：{(others.Count == 0 ? "没有" : string.Join("、", others.Select(o => $"{o.FriendlyName} {o.Mode}")))}");
-        var snug = new Dictionary<uint, RectD>();
-        if (_display is { } active && _env.Displays.BoundsOf(active.Id) is { } bounds)
-            snug[active.Id] = bounds;
-        return new Surroundings(await _env.Windows.SnapshotAsync(), others, snug);
+        var map = new Dictionary<uint, RectD>();
+        if (_activeSnugProvider?.Invoke() is { } provided)
+        {
+            foreach (var (id, bounds) in provided)
+                map.TryAdd(id, bounds);
+        }
+        if (_display is { } active && _env.Displays.BoundsOf(active.Id) is { } ownBounds)
+            map[active.Id] = ownBounds;
+        return map;
     }
 
-    private async Task SettleAsync(Surroundings before, string afterWhat, bool permanently)
+    private IReadOnlyList<RectD> CollectActiveSnugBounds()
     {
-        await _env.Timeline.SleepAsync(TopologySettle);
-        var nowMap = _env.Displays.OtherDisplays().ToDictionary(o => o.DisplayId, o => o.Mode);
-        var drifted = new List<(OtherDisplay Was, DisplayModeInfo Now)>();
-        foreach (var was in before.Others)
+        var result = new List<RectD>();
+        foreach (var rect in _env.Displays.ActiveSnugBounds())
         {
-            if (!nowMap.TryGetValue(was.DisplayId, out var cur))
-                Log.Warn($"{afterWhat}后原显示器 {was.FriendlyName} 不在活动桌面中");
-            else if (!cur.IsSameAs(was.Mode))
-                drifted.Add((was, cur));
+            if (!result.Contains(rect))
+                result.Add(rect);
         }
-
-        if (drifted.Count > 0)
+        foreach (var rect in CollectKnownSnugDisplayBounds().Values)
         {
-            Log.Info($"{afterWhat}时系统改变了其它屏幕模式，恢复中");
-            TopologyChanging?.Invoke();
-            foreach (var (was, _) in drifted)
-                await _env.Displays.SetModeAsync(was.DisplayId, was.Mode, permanently);
-            await _env.Timeline.SleepAsync(TopologySettle);
+            if (!result.Contains(rect))
+                result.Add(rect);
         }
-
-        await RestorePositionsAsync(before, afterWhat);
-
-        var wasBounds = new Dictionary<uint, RectD>();
-        foreach (var o in before.Others)
-            wasBounds.TryAdd(o.DisplayId, o.Bounds);
-        var nowBounds = new Dictionary<uint, RectD>();
-        foreach (var o in _env.Displays.OtherDisplays())
-            nowBounds.TryAdd(o.DisplayId, o.Bounds);
-        foreach (var (id, bounds) in before.Snug)
-        {
-            wasBounds[id] = bounds;
-            if (_env.Displays.BoundsOf(id) is { } currentBounds)
-                nowBounds[id] = currentBounds;
-        }
-
-        var windows = ScreenSet.Following(before.Windows, wasBounds, nowBounds);
-        await _env.Windows.RestoreAsync(windows, _touch?.PlacedWindowKey);
-    }
-
-    private async Task RestorePositionsAsync(Surroundings before, string afterWhat)
-    {
-        var others = _env.Displays.OtherDisplays();
-        var snug = _env.Displays.ActiveSnugBounds().ToList();
-        if (_display is { } active && _env.Displays.BoundsOf(active.Id) is { } activeBounds
-            && !snug.Contains(activeBounds))
-        {
-            snug.Add(activeBounds);
-        }
-
-        var drift = ScreenSet.Drift(before.Others, others, snug);
-        var names = new Dictionary<uint, string>();
-        var nowOrigins = new Dictionary<uint, PointD>();
-        foreach (var o in others)
-        {
-            names.TryAdd(o.DisplayId, o.FriendlyName);
-            nowOrigins.TryAdd(o.DisplayId, o.Bounds.Origin);
-        }
-
-        if (drift.Yielded.Count > 0)
-        {
-            var yieldedNames = string.Join("、", drift.Yielded.Select(id => names.TryGetValue(id, out var n) ? n : $"#{id}"));
-            Log.Info($"{afterWhat}时系统挪了 {yieldedNames}，摆回去会和别的屏叠上（在给 Snug 的屏让地方），不摆");
-        }
-        if (drift.Moves.Count == 0) return;
-
-        var detail = string.Join("、", drift.Moves.OrderBy(kv => kv.Key).Select(kv =>
-        {
-            var name = names.TryGetValue(kv.Key, out var n) ? n : $"#{kv.Key}";
-            var cur = nowOrigins.TryGetValue(kv.Key, out var pt) ? pt : PointD.Zero;
-            return $"{name} ({(int)cur.X},{(int)cur.Y}) -> ({(int)kv.Value.X},{(int)kv.Value.Y})";
-        }));
-        Log.Info($"{afterWhat}时系统把别的屏摆到了给这组屏幕记的位置，摆回{afterWhat}前的相对位置（{detail}）");
-        TopologyChanging?.Invoke();
-        if (await _env.Displays.PlaceDisplaysAsync(drift.Moves))
-            await _env.Timeline.SleepAsync(TopologySettle);
+        return result;
     }
 
     private async Task ReshapeAsync(uint id)
@@ -1444,11 +1413,7 @@ public sealed class PhoneDesk
     private void RemoveClosing(WindowKey key) =>
         _core.UpdateClosing(set => { set.Remove(key); return set; });
 
-    private sealed record Surroundings(
-        Dictionary<WindowKey, RectD> Windows,
-        IReadOnlyList<OtherDisplay> Others,
-        IReadOnlyDictionary<uint, RectD> Snug);
-    private sealed record Retiring(uint Id, Surroundings Before, bool Permanently);
+    private sealed record Retiring(uint Id, TopologySurroundings Before, bool Permanently);
 
     private readonly record struct WatchedKey(bool IsQuit, int Pid, WindowKey Window)
     {

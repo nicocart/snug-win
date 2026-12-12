@@ -802,6 +802,17 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
         .Select(b => b!.Value)
         .ToList();
 
+    public IReadOnlyDictionary<uint, RectD> ActiveSnugDisplayBounds()
+    {
+        var map = new Dictionary<uint, RectD>();
+        foreach (var (id, screen) in _ready)
+        {
+            if (_topology.Online(screen.Target)?.Bounds is { } bounds)
+                map[id] = bounds;
+        }
+        return map;
+    }
+
     public Task<bool> PlaceDisplaysAsync(IReadOnlyDictionary<uint, PointD> origins, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
