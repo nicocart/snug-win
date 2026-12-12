@@ -249,8 +249,18 @@ public sealed class UpstreamV212SyncTests : IDisposable
         Assert.Equal(2, windows.ZoomTotal);
 
         // Switch Touch -> Desktop: returns window & zooms back, sets Desktop mode
-        desks.SetWishes([phoneWishDesktop]);
-        Assert.Equal(DeskWorkKind.Switching, desks.StateOf(ScreenConfig.LegacyPhoneId)?.Work?.Kind);
+        var switchGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        windows.GateNextMove = switchGate.Task;
+        try
+        {
+            desks.SetWishes([phoneWishDesktop]);
+            await windows.WaitUntilMoveBlockedAsync();
+            Assert.Equal(DeskWorkKind.Switching, desks.StateOf(ScreenConfig.LegacyPhoneId)?.Work?.Kind);
+        }
+        finally
+        {
+            switchGate.TrySetResult();
+        }
         await desks.IdleAsync();
 
         var desktopState = desks.StateOf(ScreenConfig.LegacyPhoneId);

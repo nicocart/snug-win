@@ -22,6 +22,7 @@ public sealed record MonitorSnapshot(
     internal CherryMonitor? Cherry { get; init; }
     internal string AdapterHardwareId { get; init; } = string.Empty;
     internal bool HasDedicatedTarget { get; init; }
+    internal bool HasCompleteMetadata { get; init; } = true;
     internal DpiScaleRange? DpiRange { get; init; }
 
     public int? ResolveDpiScalePercent(int requestedPercent) => DpiRange?.NearestPercent(requestedPercent);
@@ -66,23 +67,34 @@ public static unsafe class DisplayConfigService
 {
     public static IReadOnlyList<MonitorSnapshot> GetActiveMonitors()
     {
-        var sources = CcdTopology.Query(Win32.QDC_ONLY_ACTIVE_PATHS)?.ActiveSources() ?? [];
-        var adapters = QueryAdapters();
-        var results = new List<MonitorSnapshot>();
-        Win32.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr h, IntPtr _, ref Win32.RECT _, IntPtr _) =>
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            var mi = new Win32.MONITORINFOEX { cbSize = (uint)Marshal.SizeOf<Win32.MONITORINFOEX>() };
-            if (!Win32.GetMonitorInfoW(h, ref mi)) return true;
-            string name = new string(mi.szDevice);
-            var source = sources.GetValueOrDefault(name) ?? new CcdSource(default, 0, name, string.Empty);
-            if (!adapters.TryGetValue(name, out var adapter)) adapter = (string.Empty, string.Empty);
-            results.Add(Snapshot(mi, name, source, adapter));
-            return true;
-        }, IntPtr.Zero);
-        return results;
+            var sources = CcdTopology.Query(Win32.QDC_ONLY_ACTIVE_PATHS)?.ActiveSources();
+            var adapters = QueryAdapters();
+            var results = new List<MonitorSnapshot>();
+            bool incomplete = false;
+            Win32.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr h, IntPtr _, ref Win32.RECT _, IntPtr _) =>
+            {
+                var mi = new Win32.MONITORINFOEX { cbSize = (uint)Marshal.SizeOf<Win32.MONITORINFOEX>() };
+                if (!Win32.GetMonitorInfoW(h, ref mi)) return true;
+                string name = new string(mi.szDevice);
+                CcdSource? foundSource = null;
+                bool hasSource = sources is not null && sources.TryGetValue(name, out foundSource);
+                var source = hasSource ? foundSource! : new CcdSource(default, 0, name, string.Empty);
+                bool hasAdapter = adapters.TryGetValue(name, out var adapter);
+                if (!hasAdapter) adapter = (string.Empty, string.Empty);
+                bool hasCompleteMetadata = hasSource && hasAdapter;
+                if (!hasCompleteMetadata) incomplete = true;
+                results.Add(Snapshot(mi, name, source, adapter, hasCompleteMetadata));
+                return true;
+            }, IntPtr.Zero);
+            if (!incomplete || attempt == 1)
+                return results;
+        }
+        return [];
     }
 
-    private static MonitorSnapshot Snapshot(Win32.MONITORINFOEX mi, string name, CcdSource source, (string Desc, string Id) adapter)
+    private static MonitorSnapshot Snapshot(Win32.MONITORINFOEX mi, string name, CcdSource source, (string Desc, string Id) adapter, bool hasCompleteMetadata)
     {
         var bounds = new RectD(mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Width, mi.rcMonitor.Height);
         var work = new RectD(mi.rcWork.Left, mi.rcWork.Top, mi.rcWork.Width, mi.rcWork.Height);
@@ -99,6 +111,7 @@ public static unsafe class DisplayConfigService
             AdapterHardwareId = adapter.Id,
             DpiRange = dpi?.Range,
             HasDedicatedTarget = dedicated && mode is not null,
+            HasCompleteMetadata = hasCompleteMetadata,
             // NOTE: 虚拟屏归属识别不应依赖 dpi.HasValue，避免系统上报异常 DPI 档位时丢失对自身虚拟屏的追踪与清理能力
             Cherry = dedicated && adapter.Id.Equals(CherryMonitorIdentity.AdapterHardwareId, StringComparison.OrdinalIgnoreCase)
                 ? CherryMonitorIdentity.FromInterface(source.TargetPath) : null

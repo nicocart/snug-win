@@ -282,6 +282,95 @@ public sealed class DisplayArrivalAndRetirementTests
         Assert.False(svc.IsRemoteExclusiveDisplayActive());
     }
 
+    [Fact]
+    public async Task IsRemoteExclusiveDisplayActive_YieldsWhenPhysicalMonitorObservedAfterCreateAndNameReused()
+    {
+        var rig = new DisplayOwnershipFixture();
+        var svc = rig.Service();
+
+        uint id = await svc.CreateAsync(ScreenFit.Standard);
+        Assert.True(svc.IsAttachedToDesktop(id));
+
+        // Physical display wakes up after CreateAsync and is observed via AppController tick snapshot / ActiveDisplays.
+        var physical = DisplayOwnershipFixture.Monitor(@"\\.\DISPLAY1", adapter: @"PCI\VEN_10DE", primary: true);
+        rig.Desktop.Add(physical);
+        svc.ObserveActiveMonitors([physical]);
+        Assert.True(svc.IsAttachedToDesktop(id));
+
+        // UU super-screen later takes over and reuses the old GDI name \\.\DISPLAY1.
+        rig.Desktop.Clear();
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor(@"\\.\DISPLAY1", adapter: @"Root\GameViewerIddDriver", primary: true)
+            with { DeviceString = "GameViewer Virtual Display Adapter" });
+
+        Assert.True(svc.IsRemoteExclusiveDisplayActive());
+        Assert.False(await svc.TryReactivateAsync(id, ScreenFit.Standard.BaseWidth));
+
+        rig.Desktop.Clear();
+        rig.Desktop.Add(physical);
+        Assert.False(svc.IsRemoteExclusiveDisplayActive());
+        Assert.True(await svc.TryReactivateAsync(id, ScreenFit.Standard.BaseWidth));
+        Assert.True(svc.IsAttachedToDesktop(id));
+    }
+
+    [Fact]
+    public void IsRemoteExclusiveDisplayActive_IgnoresIncompleteMetadataOrEmptyAdapterButTracksClonedPhysical()
+    {
+        var rig = new DisplayOwnershipFixture();
+        var svc = rig.Service();
+
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor(@"\\.\DISPLAY1", primary: true) with { HasCompleteMetadata = false });
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor(@"\\.\DISPLAY2", adapter: "", primary: true));
+        svc.ObserveActiveMonitors(rig.Active());
+
+        rig.Desktop.Clear();
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor("uu-super", adapter: @"Root\GameViewerIddDriver", primary: true)
+            with { DeviceString = "GameViewer Virtual Display Adapter" });
+        Assert.False(svc.IsRemoteExclusiveDisplayActive());
+
+        // Cloned physical monitor clears target path (HasDedicatedTarget = false) yet has complete metadata and real adapter ID.
+        rig.Desktop.Clear();
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor(@"\\.\DISPLAY1", adapter: @"PCI\VEN_10DE", primary: true)
+            with { HasDedicatedTarget = false, HasCompleteMetadata = true });
+        svc.ObserveActiveMonitors(rig.Active());
+
+        rig.Desktop.Clear();
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor(@"\\.\DISPLAY1", adapter: @"Root\GameViewerIddDriver", primary: true)
+            with { DeviceString = "GameViewer Virtual Display Adapter" });
+        Assert.True(svc.IsRemoteExclusiveDisplayActive());
+    }
+
+    [Fact]
+    public void IsRemoteExclusiveDisplayActive_IgnoresUsbmmiddVirtualDisplayOnHeadlessHost()
+    {
+        var rig = new DisplayOwnershipFixture();
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor(@"\\.\DISPLAY1", adapter: "usbmmidd", primary: true)
+            with { DeviceString = "IddSampleDriver Display" });
+        var svc = rig.Service();
+        svc.ObserveActiveMonitors(rig.Active());
+
+        rig.Desktop.Clear();
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor("uu-super", adapter: @"Root\GameViewerIddDriver", primary: true)
+            with { DeviceString = "GameViewer Virtual Display Adapter" });
+
+        Assert.False(svc.IsRemoteExclusiveDisplayActive());
+    }
+
+    [Fact]
+    public async Task IsRemoteExclusiveDisplayActive_RemainsFalseOnHeadlessHostAfterCreatingCherryDisplay()
+    {
+        var rig = new DisplayOwnershipFixture();
+        var svc = rig.Service();
+
+        uint id = await svc.CreateAsync(ScreenFit.Standard);
+        Assert.True(svc.IsAttachedToDesktop(id));
+
+        rig.Desktop.Clear();
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor("uu-super", adapter: @"Root\GameViewerIddDriver", primary: true)
+            with { DeviceString = "GameViewer Virtual Display Adapter" });
+
+        Assert.False(svc.IsRemoteExclusiveDisplayActive());
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

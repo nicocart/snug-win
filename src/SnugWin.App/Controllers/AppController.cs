@@ -287,6 +287,7 @@ public sealed class AppController : ILogSink
             var (readings, activeMonitors, now) = await Task.Run(() =>
             {
                 var monitors = DisplayConfigService.GetActiveMonitors();
+                _displays.ObserveActiveMonitors(monitors);
                 var snugInfos = new List<SnugDisplayInfo>(snugBounds.Count);
                 foreach (var (id, bounds, onlineAt) in snugBounds)
                 {

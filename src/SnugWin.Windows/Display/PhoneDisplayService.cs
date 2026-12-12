@@ -36,6 +36,7 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
     private readonly ConcurrentDictionary<uint, Screen> _ready = new();
     private readonly ConcurrentDictionary<uint, CherryMonitor> _retiring = new();
     private readonly ConcurrentDictionary<string, byte> _observedPhysicalDevices = new(StringComparer.OrdinalIgnoreCase);
+    private volatile bool _hasObservedPhysicalDisplay;
 
     public PhoneDisplayService(VirtualDisplayIpcClient? ipc = null, SnugPaths? paths = null)
         : this(ipc ?? new VirtualDisplayIpcClient(), paths, () => VirtualDisplayIpcClient.IsDriverPipeAvailable(), new()) { }
@@ -561,6 +562,8 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
 
     internal bool HasRetiring(uint displayId) => _retiring.ContainsKey(displayId);
 
+    public void ObserveActiveMonitors(IReadOnlyList<MonitorSnapshot> active) => ObservePhysicalDisplays(active);
+
     private IReadOnlyList<MonitorSnapshot> ActiveDisplays()
     {
         var active = _topology.Active();
@@ -572,9 +575,16 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
     {
         foreach (var monitor in active)
         {
-            if (monitor.Cherry is null && !IsVirtualDisplayAdapter(monitor)
-                && !_observedPhysicalDevices.ContainsKey(monitor.DeviceName))
-                _observedPhysicalDevices.TryAdd(monitor.DeviceName, 0);
+            if (monitor.HasCompleteMetadata
+                && !string.IsNullOrWhiteSpace(monitor.DeviceName)
+                && monitor.AdapterHardwareId.Length > 0
+                && monitor.Cherry is null
+                && !IsVirtualDisplayAdapter(monitor))
+            {
+                if (!_observedPhysicalDevices.ContainsKey(monitor.DeviceName))
+                    _observedPhysicalDevices.TryAdd(monitor.DeviceName, 0);
+                _hasObservedPhysicalDisplay = true;
+            }
         }
     }
 
@@ -582,7 +592,8 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
         m.Cherry is not null
         || m.DeviceString.Contains("Virtual", StringComparison.OrdinalIgnoreCase)
         || m.DeviceString.Contains("VirtuDisplay", StringComparison.OrdinalIgnoreCase)
-        || m.AdapterHardwareId.StartsWith(@"Root\", StringComparison.OrdinalIgnoreCase);
+        || m.AdapterHardwareId.StartsWith(@"Root\", StringComparison.OrdinalIgnoreCase)
+        || m.AdapterHardwareId.Equals("usbmmidd", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// True only when UU's own virtual display is active AND every real monitor previously
@@ -591,14 +602,15 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
     public bool IsRemoteExclusiveDisplayActive()
     {
         var active = ActiveDisplays();
-        if (_observedPhysicalDevices.IsEmpty) return false;
+        if (!_hasObservedPhysicalDisplay) return false;
         bool uuActive = active.Any(m =>
             m.DeviceString.Contains("GameViewer Virtual Display Adapter", StringComparison.OrdinalIgnoreCase)
             || m.AdapterHardwareId.Contains("GameViewer", StringComparison.OrdinalIgnoreCase));
+        if (!uuActive) return false;
+        // Absence of any non-virtual monitor in active guarantees every previously observed physical
+        // display is detached, even when Windows reuses an old GDI name (e.g. \\.\DISPLAY1) for UU's adapter.
         bool realStillHere = active.Any(m => m.Cherry is null && !IsVirtualDisplayAdapter(m));
-        bool observedDisplaysGone = _observedPhysicalDevices.Keys.All(name =>
-            active.All(m => !m.DeviceName.Equals(name, StringComparison.OrdinalIgnoreCase)));
-        return uuActive && !realStillHere && observedDisplaysGone;
+        return !realStillHere;
     }
 
     /// <summary>
