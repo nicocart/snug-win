@@ -307,6 +307,76 @@ public sealed class SessionSamplingTests
         Assert.False(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(45)));
     }
 
+    [Fact]
+    public void ControllerWakeGateStaysAliveAcrossLogPausesWhileConnectedUntilDisconnect()
+    {
+        var tracker = new ConnectionTracker();
+        var log = new StreamLogActivityTracker();
+        var gate = new ControllerWakeGate();
+        var growthTicks = new HashSet<double> { 0.5, 1.0, 3.5, 6.0, 8.5, 11.0, 13.5, 16.0, 18.5, 21.0, 23.5 };
+        var wakeTimes = new List<double>();
+        int pauseTicksWhileConnected = 0;
+        int suppressedCount = 0;
+        long bytes = 100;
+
+        for (int tick = 0; tick <= 56; tick++)
+        {
+            double seconds = tick * 0.5;
+            if (growthTicks.Contains(seconds))
+                bytes += 100;
+
+            bool wasConnected = tracker.IsConnected;
+            var now = Start.AddSeconds(seconds);
+            bool? active = log.Observe(42, bytes, true, now, wasConnected);
+            bool sessionActive = active == true; // overlayVisible = false
+            bool sessionAlive = sessionActive || wasConnected;
+
+            if (!sessionAlive)
+                gate.ObserveState(42, sessionActive: false, hasControllerNames: false);
+            else if (!sessionActive && wasConnected)
+                pauseTicksWhileConnected++;
+
+            if (sessionActive && gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(seconds)))
+            {
+                wakeTimes.Add(seconds);
+                gate.RecordOutcome(42, succeeded: false, out bool justSuppressed);
+                if (justSuppressed)
+                    suppressedCount++;
+            }
+
+            tracker.Update(new UUSignals(false, ControllerTable.Unreadable, active), now);
+        }
+
+        Assert.True(pauseTicksWhileConnected >= 2);
+        Assert.Equal([1.0, 11.0], wakeTimes);
+        Assert.Equal(1, suppressedCount);
+        Assert.False(tracker.IsConnected);
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(28.5)));
+    }
+
+    [Fact]
+    public void ControllerWakeGateResetsOnNullClientPidAndIgnoresMismatchedPidOutcomes()
+    {
+        var gate = new ControllerWakeGate();
+
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(0)));
+        gate.RecordOutcome(99, succeeded: false, out bool wrongFail);
+        Assert.False(wrongFail);
+        gate.RecordOutcome(42, succeeded: false, out bool firstRealFail);
+        Assert.False(firstRealFail);
+
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(10)));
+        gate.RecordOutcome(42, succeeded: false, out bool secondRealFail);
+        Assert.True(secondRealFail);
+
+        gate.RecordOutcome(99, succeeded: true, out bool wrongSuccess);
+        Assert.False(wrongSuccess);
+        Assert.False(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(25)));
+
+        gate.ObserveState(clientPid: null, sessionActive: true, hasControllerNames: false);
+        Assert.True(gate.TryBeginWakeAt(42, TimeSpan.FromSeconds(26)));
+    }
+
     private static IReadOnlyList<SessionTransition> Sample(RemoteSession session, StreamLogActivityTracker log,
         double seconds, long bytes, ControllerTable? controllers = null)
     {

@@ -53,8 +53,9 @@ public sealed class UUSensor
         long? bytes = ReadStreamLogBytes(serverPid);
         bool? active = _streamLog.Observe(serverPid, bytes, bytes.HasValue, wallClock, wasConnected);
         bool sessionActive = overlayVisible || active == true;
-        if (!sessionActive || clientPid is null)
-            _wakeGate.ObserveState(clientPid, sessionActive, hasControllerNames: false);
+        bool sessionAlive = sessionActive || wasConnected;
+        if (!sessionAlive || clientPid is null)
+            _wakeGate.ObserveState(clientPid, sessionActive: false, hasControllerNames: false);
         var controllers = _controllers.Poll(clientPid, sessionActive);
 
         return (new UUSignals(overlayVisible, controllers, active) { ManualOverride = ManualOverride }, wallClock);
@@ -141,12 +142,7 @@ public sealed class UUSensor
 
         // Empty tree usually means Qt never rendered the panel. Wake once per interval and cap
         // consecutive failed wakes per session so a persistently unreadable UU window does not flicker continuously.
-        if (!sessionActive || hiddenHome.Count == 0)
-        {
-            if (!sessionActive)
-                _wakeGate.ObserveState(clientPid, sessionActive: false, hasControllerNames: false);
-            return table;
-        }
+        if (!sessionActive || hiddenHome.Count == 0) return table;
         if (!_wakeGate.TryBeginWake(clientPid)) return table;
 
         foreach (var hwnd in hiddenHome)
