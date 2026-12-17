@@ -43,7 +43,9 @@ public sealed record CrossDeskLogLine(string Stamp, CrossDeskLogEvent Event)
 {
     public const string StartedPhrase = "Logger initialized";
     public const string SharingBeganPhrase = "Requested display and system idle-sleep inhibition for screen sharing";
+    public const string SharingBeganPhraseV1712 = "Inhibited system idle sleep for remote access";
     public const string SharingEndedPhrase = "Released screen sharing power inhibitors";
+    public const string SharingEndedPhraseV1712 = "Released system idle-sleep inhibitor";
     public const string PrivacyEnablingOnConnectionReason = "reason=Enabling privacy on connection";
     public const string SystemAudioCaptureStartedPrefix = "System audio capture started";
     public const string LocalDisplayPrefix = "Local display [";
@@ -51,6 +53,18 @@ public sealed record CrossDeskLogLine(string Stamp, CrossDeskLogEvent Event)
     public const string AttachedToPersistentHostPhrase = "GUI attached to persistent host; no second signaling login";
     public const string DxgiDisplayPrefix = "DXGI: session display slot=";
     public const string UnregisteredDisplayPrefix = "Windows capturer ignoring unregistered display after topology change:";
+
+    public static readonly IReadOnlyList<string> SharingBeganPhrases =
+    [
+        SharingBeganPhrase,
+        SharingBeganPhraseV1712
+    ];
+
+    public static readonly IReadOnlyList<string> SharingEndedPhrases =
+    [
+        SharingEndedPhrase,
+        SharingEndedPhraseV1712
+    ];
 
     public static readonly IReadOnlyList<string> Phrases =
     [
@@ -69,11 +83,11 @@ public sealed record CrossDeskLogLine(string Stamp, CrossDeskLogEvent Event)
     private const string LoggerTag = " [crossdesk] [";
 
     private static readonly Regex SystemAudioCaptureStartedRegex = new(
-        @"^System audio capture started(?: \(attempt \d+\))?$",
+        @"^System audio capture started(?: \(attempt \d+(?:, [^)]+)?\))?$",
         RegexOptions.Compiled);
 
     private static readonly Regex LocalDisplayRegex = new(
-        @"^Local display \[\d+:[^\]]+\]$",
+        @"^Local display \[\d+:[^\]]+\](?: \d+x\d+)?$",
         RegexOptions.Compiled);
 
     private static readonly Regex DxgiSlotRegex = new(
@@ -170,9 +184,11 @@ public sealed record CrossDeskLogLine(string Stamp, CrossDeskLogEvent Event)
     {
         if (message.Equals(StartedPhrase, StringComparison.Ordinal))
             return new CrossDeskLogEvent.Started();
-        if (message.Equals(SharingBeganPhrase, StringComparison.Ordinal))
+        if (message.Equals(SharingBeganPhrase, StringComparison.Ordinal)
+            || message.Equals(SharingBeganPhraseV1712, StringComparison.Ordinal))
             return new CrossDeskLogEvent.SharingBegan();
-        if (message.Equals(SharingEndedPhrase, StringComparison.Ordinal))
+        if (message.Equals(SharingEndedPhrase, StringComparison.Ordinal)
+            || message.Equals(SharingEndedPhraseV1712, StringComparison.Ordinal))
             return new CrossDeskLogEvent.SharingEnded();
         if (message.StartsWith(LastControllerLeftPhrase, StringComparison.Ordinal))
             return new CrossDeskLogEvent.LastControllerLeft();

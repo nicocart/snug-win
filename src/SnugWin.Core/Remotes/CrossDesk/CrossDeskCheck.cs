@@ -153,7 +153,14 @@ public static class CrossDeskCheck
 
     private static RemoteCheckItem EvaluatePhrases(CrossDeskCheckFacts f)
     {
-        var missing = CrossDeskLogLine.Phrases.Where(p => !f.FoundInProgram.Contains(p)).ToArray();
+        bool HasPhrase(string phrase) => phrase switch
+        {
+            CrossDeskLogLine.SharingBeganPhrase => CrossDeskLogLine.SharingBeganPhrases.Any(f.FoundInProgram.Contains),
+            CrossDeskLogLine.SharingEndedPhrase => CrossDeskLogLine.SharingEndedPhrases.Any(f.FoundInProgram.Contains),
+            _ => f.FoundInProgram.Contains(phrase)
+        };
+
+        var missing = CrossDeskLogLine.Phrases.Where(p => !HasPhrase(p)).ToArray();
         if (missing.Length > 0)
         {
             return new RemoteCheckItem(

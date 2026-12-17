@@ -78,6 +78,31 @@ public sealed class CrossDeskCheckTests
     }
 
     [Fact]
+    public void Healthy_AcceptsCrossDesk1712PowerInhibitorPhrases()
+    {
+        var foundV1712 = new HashSet<string>(
+            CrossDeskLogLine.Phrases
+                .Where(p => p is not CrossDeskLogLine.SharingBeganPhrase and not CrossDeskLogLine.SharingEndedPhrase)
+                .Append(CrossDeskLogLine.SharingBeganPhraseV1712)
+                .Append(CrossDeskLogLine.SharingEndedPhraseV1712)
+                .Append(CrossDeskRemote.SharingAssertion));
+        string[] sessionV1712 =
+        [
+            CrossDeskLine("09:03:53.951", CrossDeskLogLine.SharingBeganPhraseV1712),
+            CrossDeskLine("09:10:08.951", "Last remote controller disconnected; recovering privacy, reason=connection_closed"),
+            CrossDeskLine("09:10:18.451", CrossDeskLogLine.SharingEndedPhraseV1712)
+        ];
+
+        var items = CrossDeskCheck.Evaluate(MakeFacts(
+            version: "v1.7.12-20261215",
+            found: foundV1712,
+            log: [Started, .. DefaultDisplays, .. sessionV1712]));
+        Assert.All(items, i => Assert.Equal(RemoteCheckStatus.Ok, i.Status));
+        Assert.Contains("最长 9.5 秒", Item("远程记录", items)!.Detail);
+        Assert.Equal(0, RemoteCheck.ExitCode(items));
+    }
+
+    [Fact]
     public void NotInstalled_ReturnsSingleFailureItem()
     {
         var items = CrossDeskCheck.Evaluate(MakeFacts(version: null));
