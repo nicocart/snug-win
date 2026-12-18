@@ -77,6 +77,24 @@ public sealed class CrossDeskTests
         Assert.IsType<CrossDeskLogEvent.AttachedToPersistentHost>(events[13]);
     }
 
+    [Fact]
+    public void LogLine_ParsesCrossDesk1712PowerInhibitorAndSessionVariants()
+    {
+        var lines = new[]
+        {
+            LogLine("02:48:57.980", "Local display [1:DISPLAY1] 1920x1080", "peer_event_handler.cpp:871"),
+            LogLine("02:48:57.986", "Inhibited system idle sleep for remote access", "screen_sharing_power.cpp:427"),
+            LogLine("02:48:58.258", "System audio capture started (attempt 1, mute local output: false)", "speaker_capture_controller.cpp:191"),
+            LogLine("02:53:28.182", "Released system idle-sleep inhibitor", "screen_sharing_power.cpp:397")
+        };
+
+        var events = lines.Select(l => CrossDeskLogLine.Parse(l)?.Event).ToArray();
+        Assert.IsType<CrossDeskLogEvent.ControllerConnected>(events[0]);
+        Assert.IsType<CrossDeskLogEvent.SharingBegan>(events[1]);
+        Assert.IsType<CrossDeskLogEvent.ControllerConnected>(events[2]);
+        Assert.IsType<CrossDeskLogEvent.SharingEnded>(events[3]);
+    }
+
     [Theory]
     [InlineData("[2026-11-24 20:20:27.732] [minirtc] [info] Logger initialized")]
     [InlineData("[2026-11-24 20:20:27] [crossdesk] [info] Logger initialized")]
