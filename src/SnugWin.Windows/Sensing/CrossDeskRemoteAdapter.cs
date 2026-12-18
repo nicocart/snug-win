@@ -30,6 +30,7 @@ public sealed class CrossDeskRemoteAdapter : IRemoteAdapter
     private int? _loggedOutdatedPid;
     private bool _hasObservedProcess;
     private bool _sharing;
+    private string? _lastSessionStamp;
     private bool _outdated;
     private bool _tailFailed;
     private string? _lastSlotsSummary;
@@ -96,6 +97,7 @@ public sealed class CrossDeskRemoteAdapter : IRemoteAdapter
         IReadOnlyList<SnugDisplayInfo> snugDisplays)
     {
         int? pid = _processWatch.Resolve(wallClock);
+        bool replay = !_hasObservedProcess || pid != _lastPid;
 
         if (!_hasObservedProcess)
         {
@@ -112,6 +114,7 @@ public sealed class CrossDeskRemoteAdapter : IRemoteAdapter
             _slots.Reset();
             _lastSlotsSummary = null;
             _sharing = false;
+            _lastSessionStamp = null;
             _tailFailed = false;
             HasLegacyUnseenScreensOnIdle = false;
             NoteVersion(pid);
@@ -135,20 +138,28 @@ public sealed class CrossDeskRemoteAdapter : IRemoteAdapter
                 var parsed = CrossDeskLogLine.Parse(raw);
                 if (parsed is null) continue;
                 _slots.Take(parsed);
-                switch (parsed.Event)
+                // Only replay needs instance boundaries. A second GUI can initialize its
+                // logger several seconds before attaching to the still-running host.
+                if (replay && parsed.Event is CrossDeskLogEvent.Started)
                 {
-                    case CrossDeskLogEvent.Started:
-                        _sharing = false;
-                        break;
-                    case CrossDeskLogEvent.SharingBegan:
-                    case CrossDeskLogEvent.ControllerConnected:
-                        _sharing = true;
-                        break;
-                    case CrossDeskLogEvent.SharingEnded:
-                    case CrossDeskLogEvent.LastControllerLeft:
-                        _sharing = false;
-                        break;
+                    _sharing = false;
+                    _lastSessionStamp = parsed.Stamp;
+                    continue;
                 }
+
+                // User and SYSTEM logs arrive in file order, sometimes across polls.
+                // Validated yyyy-MM-dd HH:mm:ss.fff stamps sort ordinally. Keep ties in log order.
+                bool? sharing = parsed.Event switch
+                {
+                    CrossDeskLogEvent.SharingBegan or CrossDeskLogEvent.ControllerConnected => true,
+                    CrossDeskLogEvent.SharingEnded or CrossDeskLogEvent.LastControllerLeft => false,
+                    _ => null
+                };
+                if (sharing is null || string.CompareOrdinal(parsed.Stamp, _lastSessionStamp) < 0)
+                    continue;
+
+                _lastSessionStamp = parsed.Stamp;
+                _sharing = sharing.Value;
             }
 
             if (_tailFailed)

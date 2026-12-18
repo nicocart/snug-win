@@ -342,6 +342,127 @@ public sealed class CrossDeskTests
         Assert.Equal(prevCount, cursorRun.Inputs.Count);
     }
 
+    private const string LastLeft = "Last remote controller disconnected; recovering privacy, reason=connection_closed";
+    private const string DisplayConnected = "Local display [1:DISPLAY1] 1920x1080";
+
+    private sealed class SessionLogs : IDisposable
+    {
+        private readonly DirectoryInfo _dir = Directory.CreateTempSubdirectory("snug-crossdesk-");
+        private readonly CrossDeskRemoteAdapter _adapter;
+        private DateTimeOffset _now = DateTimeOffset.UtcNow;
+        private bool _present;
+
+        public string UserLog => Path.Combine(_dir.FullName, "user.log");
+        public string HostLog => Path.Combine(_dir.FullName, "host.log");
+        public int Pid { get; set; } = 100;
+
+        public SessionLogs()
+        {
+            _adapter = new CrossDeskRemoteAdapter([UserLog, HostLog], () => Pid, p => p == Pid,
+                () => true, () => [], getVersion: () => "v1.7.12");
+        }
+
+        public bool Sample()
+        {
+            _now = _now.AddSeconds(4);
+            return _present = _adapter.Sample(_now, _present, []).Observation.Present;
+        }
+
+        public void Dispose() => _dir.Delete(recursive: true);
+    }
+
+    [Theory]
+    [InlineData(CrossDeskLogLine.SharingEndedPhraseV1712)]
+    [InlineData(CrossDeskLogLine.SharingEndedPhrase)]
+    [InlineData(LastLeft)]
+    public void RemoteAdapter_LateOldEndDoesNotCancelReconnection(string delayedEnd)
+    {
+        using var logs = new SessionLogs();
+        File.WriteAllLines(logs.HostLog, [
+            LogLine("10:00:00.000", CrossDeskLogLine.SharingBeganPhraseV1712),
+            LogLine("10:00:01.000", LastLeft),
+            LogLine("10:00:01.319", DisplayConnected)
+        ]);
+        Assert.True(logs.Sample());
+        File.AppendAllLines(logs.HostLog, [LogLine("10:00:01.001", delayedEnd)]);
+        Assert.True(logs.Sample());
+        File.AppendAllLines(logs.HostLog, [LogLine("10:00:02.000", LastLeft)]);
+        Assert.False(logs.Sample());
+        File.AppendAllLines(logs.HostLog, [LogLine("10:00:01.800", DisplayConnected)]);
+        Assert.False(logs.Sample());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RemoteAdapter_DualLogsUseSessionTimeDespiteFileOrder(bool reconnect)
+    {
+        using var logs = new SessionLogs();
+        File.WriteAllLines(logs.HostLog, [LogLine("10:00:00.000", DisplayConnected)]);
+        Assert.True(logs.Sample());
+        // The user log is polled first, but contains the later transition.
+        File.AppendAllLines(logs.UserLog, [LogLine("10:00:02.000", reconnect ? DisplayConnected : LastLeft)]);
+        File.AppendAllLines(logs.HostLog, [LogLine("10:00:01.000", reconnect ? LastLeft : DisplayConnected)]);
+        Assert.Equal(reconnect, logs.Sample());
+    }
+
+    [Theory]
+    [InlineData(CrossDeskLogLine.AttachedToPersistentHostPhrase)]
+    [InlineData("GUI connected to the persistent host channel")]
+    public void RemoteAdapter_GuiStartupDuringSharingKeepsHostPresent(string attached)
+    {
+        using var logs = new SessionLogs();
+        File.WriteAllLines(logs.HostLog, [LogLine("10:00:00.000", CrossDeskLogLine.SharingBeganPhrase)]);
+        Assert.True(logs.Sample());
+        File.AppendAllLines(logs.UserLog, [LogLine("10:00:01.000", "Logger initialized", null)]);
+        Assert.True(logs.Sample());
+        File.AppendAllLines(logs.UserLog, [LogLine("10:00:12.000", attached)]);
+        Assert.True(logs.Sample());
+        File.AppendAllLines(logs.HostLog, [LogLine("10:00:13.000", LastLeft)]);
+        Assert.False(logs.Sample());
+    }
+
+    [Fact]
+    public void RemoteAdapter_MultipleControllersEndOnlyOnLastDeparture()
+    {
+        using var logs = new SessionLogs();
+        File.WriteAllLines(logs.HostLog, [
+            LogLine("02:48:57.980", DisplayConnected),
+            LogLine("02:48:57.986", CrossDeskLogLine.SharingBeganPhraseV1712)
+        ]);
+        Assert.True(logs.Sample());
+        File.AppendAllLines(logs.HostLog, [
+            LogLine("02:49:00.000", DisplayConnected),
+            LogLine("02:49:00.000", "Local display [2:DISPLAY2] 1920x1080")
+        ]);
+        Assert.True(logs.Sample());
+        // CrossDesk emits no last-controller or release signal while another controller remains.
+        Assert.True(logs.Sample());
+        File.AppendAllLines(logs.HostLog, [
+            LogLine("02:53:28.182", LastLeft),
+            LogLine("02:53:28.182", CrossDeskLogLine.SharingEndedPhraseV1712)
+        ]);
+        Assert.False(logs.Sample());
+        File.AppendAllLines(logs.HostLog, [LogLine("02:53:28.182", DisplayConnected)]);
+        Assert.True(logs.Sample());
+    }
+
+    [Fact]
+    public void RemoteAdapter_NewPidResetsSessionAndReplaysOnlyCurrentInstance()
+    {
+        using var logs = new SessionLogs();
+        File.WriteAllLines(logs.HostLog, [LogLine("14:00:00.000", DisplayConnected)]);
+        Assert.True(logs.Sample());
+        logs.Pid++;
+        File.AppendAllLines(logs.HostLog, [LogLine("14:01:00.000", "Logger initialized", null)]);
+        Assert.False(logs.Sample());
+        logs.Pid++;
+        File.WriteAllLines(logs.HostLog, [LogLine("12:00:00.000", DisplayConnected)]);
+        Assert.True(logs.Sample());
+        File.AppendAllLines(logs.HostLog, [LogLine("12:00:01.000", CrossDeskLogLine.SharingEndedPhraseV1712)]);
+        Assert.False(logs.Sample());
+    }
+
     [Fact]
     public void RemoteAdapter_TailsLogTracksSharingAndResetsOnExit()
     {
