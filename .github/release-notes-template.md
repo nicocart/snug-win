@@ -20,7 +20,15 @@ Windows 10/11 上为 **网易 UU远程**、**CrossDesk**、**连连控（AskLink
 
 每个包内都附带 `快速开始.txt`。
 
-### 本版变化
+### 本版变化 / What’s new
+
+SnugWin 现可识别 CrossDesk 1.7.12+ 的新版防休眠、音频采集和显示器日志，自检也兼容新旧防休眠提示。感谢 aquafeeel 提交 [PR #10](https://github.com/nicocart/snug-win/pull/10)。
+
+后续修复了两处会话误判。迟到的旧事件不再覆盖当前状态，共享期间再次打开 CrossDesk 界面也不会被误判为断开。
+
+SnugWin now recognizes the updated sleep inhibition, audio capture and display logs in CrossDesk 1.7.12+. Self-checks accept both old and new sleep inhibition messages. Thanks to aquafeeel for [PR #10](https://github.com/nicocart/snug-win/pull/10).
+
+Two follow-up fixes improve session detection. Late events from older sessions no longer overwrite the current state. Reopening the CrossDesk window while sharing no longer triggers a false disconnect.
 
 {{COMMITS}}
 
@@ -42,7 +50,7 @@ Windows 10/11 上为 **网易 UU远程**、**CrossDesk**、**连连控（AskLink
 ### 致谢与许可
 
 - 上游 macOS 原版：[zephyr4123/snug](https://github.com/zephyr4123/snug)（v2.16.3，致谢上游反馈与修复 mingtian886 #75/#62/#68/#89、willimxp #69、xiaoyouxy #90、Jiangxy02 #91、ShadowCabnient #92）
-- 社区 PR 贡献者：aquafeeel (#6/#8)、wushuai0802 (#7/#9)
+- 社区 PR 贡献者：aquafeeel (#6/#8/#10)、wushuai0802 (#7/#9)
 - 虚拟显示器驱动：[MolotovCherry/virtual-display-rs](https://github.com/MolotovCherry/virtual-display-rs)（0.3.1）
 - 本项目：MIT License，第三方声明见 [THIRD_PARTY_NOTICES.md](https://github.com/nicocart/snug-win/blob/main/THIRD_PARTY_NOTICES.md)
 

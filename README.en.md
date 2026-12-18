@@ -29,9 +29,9 @@ Display and input enhancements for remote Windows PCs<br>A dedicated virtual scr
 
 | Date | Announcement |
 | :--- | :--- |
+| **2026‑12‑18** | 🔧 **CrossDesk 1.7.12+** — SnugWin recognizes the new log format, ignores stale session events and no longer reports a disconnect when you reopen the CrossDesk window. Thanks to aquafeeel for [PR #10](https://github.com/nicocart/snug-win/pull/10). |
 | **2026‑12‑10** | 🔧 **RustDesk 1.5.4+ compatibility (#90)**: drops local IPC probing in favor of chronological log-merge presence detection supporting both 1.5.3 and 1.5.4+/1.5.5; see [Known Limitations](docs/limitations.en.md#rustdesk-self-hosted) |
 | **2026‑12‑09** | 🆕 **New: ToDesk**: virtual screens are created automatically on connection and work with the App Library; see [Quick Start](#-quick-start) |
-| **2026‑12‑05** | ✨ **Fit remote · CrossDesk 1.7.8**: phone and tablet screens match the chosen remote app's picture area with minimal black bars, and CrossDesk 1.7.8 gains per-connection discovery and native Android gestures; see [Dedicated Screens](#-a-dedicated-screen-for-every-device) |
 
 [All announcements →](docs/announcements.en.md)
 
