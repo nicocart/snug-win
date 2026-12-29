@@ -196,6 +196,35 @@ public sealed class DisplayArrivalAndRetirementTests
         Assert.Equal([id], rig.Removes);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Rollback_RemovesActiveArrival_WhenInventoryIsMissingOrPending(bool pending)
+    {
+        var rig = new DisplayOwnershipFixture();
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor(@"\\.\DISPLAY1", primary: true));
+        rig.Arrive = id =>
+        {
+            var target = rig.Plug(id);
+            rig.Desktop.Add(DisplayOwnershipFixture.Monitor(@"\\.\DISPLAY18", target) with { HasDedicatedTarget = false });
+            rig.ActiveSnapshot = () =>
+            {
+                // The monitor is visible in the desktop topology, but PnP cannot bind its receipt yet.
+                if (pending) rig.DuringInspection = scan => scan.ObservePresent(null, target.ContainerId);
+                else rig.Present.Clear();
+                rig.ActiveSnapshot = null;
+                return rig.Desktop.ToArray();
+            };
+        };
+
+        var svc = rig.Service();
+        var ex = await Assert.ThrowsAsync<PhoneScreenException>(() => svc.CreateAsync(ScreenFit.Standard));
+
+        Assert.Equal(PhoneScreenErrorKind.NeverOnline, ex.Kind);
+        Assert.Equal([0u], rig.Removes);
+        Assert.DoesNotContain(rig.Desktop, m => m.Cherry is not null);
+    }
+
     [Fact]
     public async Task V2Arrival_WithDifferentModeTable_IsNotClaimedOrRolledBack()
     {
