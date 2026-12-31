@@ -42,6 +42,49 @@ public sealed class BannerDpiTests
         public override long GetTimestamp() => (long)(Seconds * TimestampFrequency);
     }
 
+    [Fact]
+    public void SamplingWindow_StartsAtRetirement_NotAtNextPollOrReshape()
+    {
+        var clock = new Clock();
+        var check = new BannerDpi(clock);
+        var main = Monitor("main", primary: true) with
+        {
+            Bounds = new(0, 0, 1920, 1080), WorkArea = new(0, 0, 1920, 1040)
+        };
+        int reads = 0;
+        void Tick(double t, bool active = false)
+        {
+            clock.Seconds = t;
+            check.Observe([main], active, () => { reads++; return new(1, new(1500, 840, 400, 180), 144, true); });
+        }
+        Tick(0, true);
+        Tick(1);
+        Tick(4);
+        Assert.Equal(0, reads);
+        check.Retired();
+        Tick(124);
+        Tick(127);
+        Assert.Equal(0, reads);
+        check.Retired();
+        Tick(240);
+        Tick(242);
+        Tick(243);
+        Assert.True(check.Warning);
+        Tick(247);
+        Assert.Equal(2, reads);
+        Assert.False(check.Warning);
+        check.Retired();
+        Tick(248);
+        Tick(250);
+        Tick(251);
+        Assert.True(check.Warning);
+        Tick(252, true);
+        Assert.False(check.Warning);
+        Tick(255);
+        Tick(260);
+        Assert.Equal(4, reads);
+    }
+
     [Theory]
     [InlineData("wrong")]
     [InlineData("correct")]
@@ -53,6 +96,8 @@ public sealed class BannerDpiTests
     [InlineData("layout")]
     [InlineData("gap")]
     [InlineData("ambiguous")]
+    [InlineData("primaryChanged")]
+    [InlineData("tiny")]
     public void RequiresStableVisibleMismatchOnActualMonitor(string scenario)
     {
         var clock = new Clock();
@@ -73,6 +118,8 @@ public sealed class BannerDpiTests
         }
         Tick(0);
         Tick(1, true);
+        clock.Seconds = 2;
+        check.Retired();
         Tick(2);
         Tick(3);
         Assert.Equal(0, reads);
@@ -80,10 +127,16 @@ public sealed class BannerDpiTests
         if (scenario == "hidden") sample = sample with { Visible = false };
         if (scenario == "correct") sample = sample with { Dpi = 120 };
         if (scenario == "zero") sample = sample with { Bounds = default };
+        if (scenario == "tiny") sample = sample with { Bounds = new(3820, 1020, 10, 10) };
         Tick(4);
         Tick(4.5);
         if (scenario == "moving") sample = sample with { Bounds = sample.Bounds.OffsetBy(10, 0) };
         if (scenario == "layout") screens[1] = other with { WorkArea = other.WorkArea.OffsetBy(10, 0) };
+        if (scenario == "primaryChanged")
+        {
+            screens[0] = main with { IsPrimary = false };
+            screens[1] = other with { IsPrimary = true };
+        }
         Tick(scenario == "gap" ? 8 : 5);
         Assert.Equal(scenario == "wrong", check.Warning);
         sample = sample with { Dpi = 120 };

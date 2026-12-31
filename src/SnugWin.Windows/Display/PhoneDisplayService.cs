@@ -73,7 +73,7 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
                         && _retiring.TryGetValue(receipt.DriverId, out var retiringTarget)
                         && retiringTarget == receipt)
                     {
-                        _retiring.TryRemove(receipt.DriverId, out _);
+                        CompleteRetirement(receipt.DriverId);
                     }
                 }
             }
@@ -83,7 +83,7 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
                     && !attempted.Contains(target)
                     && await RemoveOwnedAsync(target, ct).ConfigureAwait(false))
                 {
-                    _retiring.TryRemove(id, out _);
+                    CompleteRetirement(id);
                 }
             }
             if (_unconfirmed.Count > 0 || _ownership.PendingAll().Count > 0)
@@ -506,13 +506,19 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
             }
             if (!_retiring.TryGetValue(displayId, out var target)) return false;
             if (!await RemoveOwnedAsync(target, ct).ConfigureAwait(false)) return false;
-            _retiring.TryRemove(displayId, out _);
+            CompleteRetirement(displayId);
             if (_unconfirmed.Count > 0)
                 await ReconcileUnconfirmedAsync(_topology.Inspect(), await DriverStateAsync(ct).ConfigureAwait(false), ct).ConfigureAwait(false);
             _topology.RestoreCursorIfStranded();
             return true;
         }
         finally { _changes.Release(); }
+    }
+
+    private void CompleteRetirement(uint id)
+    {
+        _retiring.TryRemove(id, out _);
+        if (_ready.IsEmpty && _retiring.IsEmpty) _banner?.Retired();
     }
 
     private async Task<bool> RemoveOwnedAsync(CherryMonitor target, CancellationToken ct)

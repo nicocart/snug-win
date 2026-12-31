@@ -1840,28 +1840,8 @@ public sealed class AppController : ILogSink
     public string GetStatusSummary()
     {
         if (!IsDriverPipeAvailable) return "未检测到虚拟屏驱动";
-        if (_desks.Wishes.FirstOrDefault(w => _desks.StateOf(w.Id)?.SettlementFailed == true) is { } failed)
-            return $"「{failed.Name}」布局整理失败，请关闭该屏幕后重新启用";
-        if (_screensUnseenBy is { } unseenRemote)
-            return $"重新连接 {unseenRemote.DisplayName} 以识别新屏幕";
-        var readyCount = _desks.Wishes.Count(w => _desks.StateOf(w.Id)?.ScreenPhase == PhoneScreenPhase.Ready);
-        if (readyCount > 0)
-        {
-            if (readyCount == 1)
-                return _session.IsConnected ? "远程中（虚拟屏已就绪）" : "虚拟屏就绪";
-            return _session.IsConnected ? $"远程中（{readyCount} 块屏就绪）" : $"{readyCount} 块屏就绪";
-        }
-        if (_desks.Wishes.Any(w => _desks.StateOf(w.Id)?.ScreenPhase == PhoneScreenPhase.Preparing))
-            return "正在创建虚拟屏...";
-        if (_desks.Wishes.Any(w => _desks.StateOf(w.Id)?.ScreenPhase == PhoneScreenPhase.Failed))
-            return "建屏失败（重试中）";
-        int suspendedCount = _desks.Wishes.Count(w => _desks.StateOf(w.Id)?.ScreenPhase == PhoneScreenPhase.Suspended);
-        if (suspendedCount > 0)
-            return $"远程中（{suspendedCount} 块屏等待显示布局恢复）";
-        if (_desks.HasAnyDismissedTouch && _session.InEpisode)
-            return "远程中（已退出触屏）";
-        if (_displays.BannerScaleWarning) return "撤屏后 Windows 通知缩放与所在屏幕不符，请检查通知是否被裁切";
-        return _session.IsConnected ? "远程中" : "待机中";
+        return _desks.StatusSummary(_session.IsConnected, _session.InEpisode,
+            _displays.BannerScaleWarning, _screensUnseenBy?.DisplayName);
     }
 
     private void NotifySummary() => StateSummaryChanged?.Invoke(GetStatusSummary());

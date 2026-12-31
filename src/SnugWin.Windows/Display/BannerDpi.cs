@@ -9,29 +9,33 @@ namespace SnugWin.Windows.Display;
 internal sealed class BannerDpi(TimeProvider clock)
 {
     internal sealed record Sample(nint Handle, RectD Bounds, uint Dpi, bool Visible);
-    private (uint Id, RectD Bounds, RectD Work, int? Scale)[]? _layout;
-    private bool _sawScreen;
+    private (uint Id, RectD Bounds, RectD Work, int? Scale, bool Primary)[]? _layout;
+    private long _pendingRetirement = long.MinValue;
     private long? _after, _last;
     private long _stable, _first;
     private Sample? _candidate;
     private volatile bool _warning;
     internal bool Warning => _warning;
 
+    // The sampler can be delayed by sleep or miss a short-lived screen entirely.
+    internal void Retired() => Interlocked.Exchange(ref _pendingRetirement, clock.GetTimestamp());
+
     internal void Observe(IReadOnlyList<MonitorSnapshot> screens, bool hasDesk, Func<Sample?> read)
     {
+        long retired = Interlocked.Exchange(ref _pendingRetirement, long.MinValue);
         long now = clock.GetTimestamp();
         if (hasDesk)
         {
-            _sawScreen = true;
             _after = null;
             _layout = null;
             Reset();
             return;
         }
-        if (_sawScreen)
+        if (retired != long.MinValue)
         {
-            _sawScreen = false;
-            _after = now;
+            _after = retired;
+            _layout = null;
+            Reset();
         }
         if (_after is not { } end) return;
         if (clock.GetElapsedTime(end, now).TotalSeconds >= 120)
@@ -41,8 +45,16 @@ internal sealed class BannerDpi(TimeProvider clock)
             return;
         }
 
+        if (screens.Count(m => m.IsPrimary) != 1
+            || screens.Any(m => !m.HasCompleteMetadata || !m.HasDedicatedTarget || m.Cherry is not null
+                || string.Equals(m.AdapterHardwareId, CherryMonitorIdentity.AdapterHardwareId, StringComparison.OrdinalIgnoreCase)))
+        {
+            _layout = null;
+            Reset();
+            return;
+        }
         var layout = screens.OrderBy(m => m.StableId)
-            .Select(m => (m.StableId, m.Bounds, m.WorkArea, m.Mode.DpiScalePercent)).ToArray();
+            .Select(m => (m.StableId, m.Bounds, m.WorkArea, m.Mode.DpiScalePercent, m.IsPrimary)).ToArray();
         if (_layout is null || !_layout.SequenceEqual(layout))
         {
             _layout = layout;
@@ -50,10 +62,7 @@ internal sealed class BannerDpi(TimeProvider clock)
             Reset();
         }
         if (clock.GetElapsedTime(_stable, now).TotalSeconds < 2
-            || screens.Count(m => m.IsPrimary) != 1
-            || screens.Any(m => !m.HasCompleteMetadata || !m.HasDedicatedTarget || m.Cherry is not null
-                || string.Equals(m.AdapterHardwareId, CherryMonitorIdentity.AdapterHardwareId, StringComparison.OrdinalIgnoreCase))
-            || read() is not { Visible: true, Dpi: > 0, Bounds: { Width: > 0, Height: > 0 } } banner)
+            || read() is not { Visible: true, Dpi: > 0, Bounds: { Width: >= 120, Height: >= 32 } } banner)
         { Reset(); return; }
 
         var b = banner.Bounds;

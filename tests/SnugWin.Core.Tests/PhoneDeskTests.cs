@@ -469,6 +469,35 @@ public sealed class PhoneDeskTests : IDisposable
     }
 
     [Theory]
+    [InlineData("dismissed")]
+    [InlineData("exclusive")]
+    [InlineData("failed")]
+    public async Task StatusSummary_PrioritizesRecoveryAndBannerWarning(string scenario)
+    {
+        var displays = new FakeDisplays { RemoteExclusive = scenario == "exclusive" };
+        var windows = new FakeWindows { OnRestore = _ => { if (scenario == "failed") throw new IOException(); } };
+        var desks = new DeskSet(displays, windows, new FakeApps(), _paths, new FakeTimeline());
+        var phone = new PhoneChoice("Phone", new PhoneScreenSpecData(1080, 1920));
+        desks.SetRemote(true);
+        desks.SetWishes([new("a", "手机", phone, ScreenOrientation.Portrait, ScreenFit.Standard, ScreenBehavior.Touch)]);
+        await desks.IdleAsync();
+        if (scenario == "dismissed")
+        {
+            desks.DismissScreen("a");
+            await desks.IdleAsync();
+            Assert.True(desks.HasAnyDismissedTouch);
+            Assert.Contains("通知缩放", desks.StatusSummary(true, true, true, null));
+            Assert.Contains("已退出触屏", desks.StatusSummary(true, true, false, null));
+        }
+        else
+        {
+            desks.DismissNotice("a");
+            Assert.Contains(scenario == "failed" ? "重新启用" : "等待显示布局恢复",
+                desks.StatusSummary(true, true, false, null));
+        }
+    }
+
+    [Theory]
     [InlineData(ScreenBehavior.Touch, "pull")]
     [InlineData(ScreenBehavior.Desktop, "pull")]
     [InlineData(ScreenBehavior.Touch, "open")]

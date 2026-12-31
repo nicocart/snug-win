@@ -77,6 +77,24 @@ public sealed class DeskSet
     public bool IsAnyTouchReady => _desks.Values.Any(d => d.Behavior == ScreenBehavior.Touch && d.State.ScreenPhase == PhoneScreenPhase.Ready);
     public bool HasAnyDismissedTouch => _desks.Values.Any(d => d.Behavior == ScreenBehavior.Touch && d.State.Dismissed);
 
+    public string StatusSummary(bool connected, bool inEpisode, bool bannerScaleWarning, string? unseenRemote)
+    {
+        if (_desks.Values.FirstOrDefault(d => d.State.SettlementFailed) is { } failed)
+            return $"「{failed.ScreenName}」布局整理失败，请关闭该屏幕后重新启用";
+        if (unseenRemote is not null) return $"重新连接 {unseenRemote} 以识别新屏幕";
+        int Count(PhoneScreenPhase phase) => _desks.Values.Count(d => d.State.ScreenPhase == phase);
+        int ready = Count(PhoneScreenPhase.Ready);
+        if (ready == 1) return connected ? "远程中（虚拟屏已就绪）" : "虚拟屏就绪";
+        if (ready > 1) return connected ? $"远程中（{ready} 块屏就绪）" : $"{ready} 块屏就绪";
+        if (Count(PhoneScreenPhase.Preparing) > 0) return "正在创建虚拟屏...";
+        if (Count(PhoneScreenPhase.Failed) > 0) return "建屏失败（重试中）";
+        int suspended = Count(PhoneScreenPhase.Suspended);
+        if (suspended > 0) return $"远程中（{suspended} 块屏等待显示布局恢复）";
+        if (bannerScaleWarning) return "撤屏后 Windows 通知缩放可能异常，请检查通知是否被裁切";
+        if (HasAnyDismissedTouch && inEpisode) return "远程中（已退出触屏）";
+        return connected ? "远程中" : "待机中";
+    }
+
     public PhoneDesk? DeskOfDisplay(uint displayId) =>
         _desks.Values.FirstOrDefault(d => d.State.DisplayId == displayId);
 
