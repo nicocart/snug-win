@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -57,7 +58,7 @@ public sealed class PhoneDesk
     private int _failures;
     private bool _circuitBreakerTripped;
     private bool _verifying;
-    private readonly Dictionary<WatchedKey, CancellationTokenSource> _watches = new();
+    private readonly ConcurrentDictionary<WatchedKey, CancellationTokenSource> _watches = new();
 
     public string ScreenId => _core.ScreenId;
     public string ScreenName => _core.ScreenName;
@@ -441,13 +442,14 @@ public sealed class PhoneDesk
                 _core.SetNotice(new DeskNotice.WindowUnresponsive(app.App.Name));
                 return;
             }
-            WatchQuit(app);
+            if (_core.State.Quitting.Contains(app.Pid)) WatchQuit(app);
         });
     }
 
     public void ForceQuit(int pid, string appName)
     {
         Unwatch(WatchedKey.ForQuit(pid));
+        RemoveQuitting(pid);
         _core.SetNotice(null);
         Log.Warn($"强制退出 {appName}（pid {pid}）");
         _ = _lane.Run(async () =>
@@ -460,7 +462,7 @@ public sealed class PhoneDesk
     public void Close(WindowInfo window)
     {
         var key = WatchedKey.ForClose(window.Key);
-        if (_watches.ContainsKey(key)) return;
+        if (_core.State.Closing.Contains(window.Key) || _watches.ContainsKey(key)) return;
         _core.SetNotice(null);
         _core.UpdateClosing(set => { set.Add(window.Key); return set; });
 
@@ -491,7 +493,7 @@ public sealed class PhoneDesk
                 return;
             }
             Log.Info($"关闭 {window.Label}");
-            WatchClose(window, hides: wasShown);
+            if (_core.State.Closing.Contains(window.Key)) WatchClose(window, hides: wasShown);
         });
     }
 
@@ -656,6 +658,7 @@ public sealed class PhoneDesk
         if (!on)
         {
             _touch?.StopWatchingReplacement();
+            StopWatchingApps();
             SettleDisplays();
             return;
         }
@@ -783,18 +786,21 @@ public sealed class PhoneDesk
 
     internal void ClearActiveDisplayAfterRetire() => SetDisplay(null);
 
+    private void StopWatchingApps()
+    {
+        foreach (var key in _watches.Keys) Unwatch(key);
+        if (_core.State.Closing.Count != 0 || _core.State.Quitting.Count != 0)
+            _core.State = _core.State with { Quitting = new HashSet<int>(), Closing = new HashSet<WindowKey>() };
+    }
+
     internal void FinalizeRemovedState()
     {
-        foreach (var cts in _watches.Values) cts.Cancel();
-        _watches.Clear();
-
+        StopWatchingApps();
         _core.State = _core.State with
         {
             ScreenPhase = PhoneScreenPhase.Off,
             DisplayId = null,
-            Notice = null,
-            Quitting = new HashSet<int>(),
-            Closing = new HashSet<WindowKey>()
+            Notice = null
         };
     }
 
@@ -1285,6 +1291,7 @@ public sealed class PhoneDesk
     {
         Watch(WatchedKey.ForQuit(app.Pid), async ct =>
         {
+            bool canceled = false;
             try
             {
                 var answer = await AwaitAnswerAsync(app.Pid, QuitWait, async () => !await _env.Apps.IsRunningAsync(app.Pid), ct);
@@ -1296,6 +1303,7 @@ public sealed class PhoneDesk
                         Gone?.Invoke(new DeskGone.App(app.Pid));
                         break;
                     case AnswerKind.Canceled:
+                        canceled = true;
                         Log.Info($"{app.App.Name} 没退出（用户取消）");
                         break;
                     case AnswerKind.Stalled:
@@ -1318,7 +1326,11 @@ public sealed class PhoneDesk
             }
             finally
             {
-                RemoveQuitting(app.Pid);
+                if (!ct.IsCancellationRequested)
+                {
+                    RemoveQuitting(app.Pid);
+                    if (canceled) VerifyPlacement();
+                }
             }
         });
     }
@@ -1327,6 +1339,7 @@ public sealed class PhoneDesk
     {
         Watch(WatchedKey.ForClose(window.Key), async ct =>
         {
+            bool canceled = false;
             try
             {
                 var answer = await AwaitAnswerAsync(window.Key.Pid, CloseWait, async () =>
@@ -1342,6 +1355,7 @@ public sealed class PhoneDesk
                         Gone?.Invoke(new DeskGone.Window(window.Key));
                         break;
                     case AnswerKind.Canceled:
+                        canceled = true;
                         Log.Info($"{window.Label} 没关（用户取消）");
                         break;
                     case AnswerKind.Stalled:
@@ -1352,7 +1366,11 @@ public sealed class PhoneDesk
             }
             finally
             {
-                RemoveClosing(window.Key);
+                if (!ct.IsCancellationRequested)
+                {
+                    RemoveClosing(window.Key);
+                    if (canceled) VerifyPlacement();
+                }
             }
         });
     }
@@ -1370,15 +1388,14 @@ public sealed class PhoneDesk
             }
             finally
             {
-                if (!cts.IsCancellationRequested)
-                    _watches.Remove(key);
+                _watches.TryRemove(new KeyValuePair<WatchedKey, CancellationTokenSource>(key, cts));
             }
         });
     }
 
     private void Unwatch(WatchedKey key)
     {
-        if (_watches.Remove(key, out var cts)) cts.Cancel();
+        if (_watches.TryRemove(key, out var cts)) cts.Cancel();
     }
 
     private enum AnswerKind { Done, Canceled, Stalled }
@@ -1420,6 +1437,7 @@ public sealed class PhoneDesk
         if (ct.IsCancellationRequested) return;
         await _lane.Run(async () =>
         {
+            if (ct.IsCancellationRequested) return;
             _core.Start(new DeskWork(DeskWorkKind.Placing, window.Label));
             try
             {

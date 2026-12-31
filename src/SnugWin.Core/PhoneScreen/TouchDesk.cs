@@ -82,8 +82,14 @@ internal sealed class TouchDesk : IDeskMode
             return;
         }
         StopWatchingReplacement();
-        if (_placement?.Window.Key == window.Key)
+        if (_placement is { } current && current.Window.Key == window.Key)
         {
+            if (!zoom)
+            {
+                current.Asking = true;
+                _closeButton = null;
+                SyncMode();
+            }
             await RevealAsync();
             return;
         }
@@ -240,15 +246,7 @@ internal sealed class TouchDesk : IDeskMode
         p.Record.Filled = got;
         DeskCore.WriteRecord(p.Record, _ledger);
 
-        if (p.Asking)
-        {
-            _closeButton = null;
-        }
-        else
-        {
-            var cbRect = await _env.Windows.CloseButtonAsync(p.Window.Key);
-            _closeButton = cbRect is { } r ? new CloseButton(r, p.Window.Key.Handle, got) : null;
-        }
+        _closeButton = p.Asking ? null : await ReadCloseButtonAsync(p, got);
         SyncMode();
 
         bool placedAtOrigin = Math.Abs(got.MinX - area.MinX) < 2 && Math.Abs(got.MinY - area.MinY) < 2;
@@ -259,6 +257,19 @@ internal sealed class TouchDesk : IDeskMode
         Log.Info($"{p.Window.Label} 在 {current} 宽铺不满（实际 {got.Short}），换到 {nextWidth} 宽");
         p.Width = nextWidth;
         return await FillCoreAsync(p, id);
+    }
+
+    private async Task<CloseButton?> ReadCloseButtonAsync(DeskPlacement p, RectD frame) =>
+        await _env.Windows.CloseButtonAsync(p.Window.Key) is { } rect
+            ? new CloseButton(rect, p.Window.Key.Handle, frame) : null;
+
+    private async Task CheckPromptAsync(DeskPlacement p, WindowLook look)
+    {
+        if (!p.Asking || look.Minimized || look.Sheet is not null
+            || _core.State.Closing.Contains(p.Window.Key) || _core.State.Quitting.Contains(p.Window.Key.Pid)
+            || (await _env.Windows.AskingWindowAsync(p.Window.Key.Pid))?.Key == p.Window.Key) return;
+        p.Asking = false;
+        _closeButton = await ReadCloseButtonAsync(p, look.Frame);
     }
 
     public async Task RevealAsync()
@@ -298,6 +309,7 @@ internal sealed class TouchDesk : IDeskMode
             return;
         }
         p.SheetWidth = WidthHolding(look.Sheet);
+        await CheckPromptAsync(p, look);
         SetPlacement(p);
         bool moved = p.Settled is null || !look.Frame.Matches(p.Settled.Value.Frame);
         bool scaleDrifted = _core.ShouldRestoreScale(id, p.ScreenWidth);
@@ -341,8 +353,9 @@ internal sealed class TouchDesk : IDeskMode
         if (look is null || _listVisible || !ReferenceEquals(_placement, p)) return;
         int was = p.ScreenWidth;
         p.SheetWidth = WidthHolding(look.Sheet);
+        await CheckPromptAsync(p, look);
         SetPlacement(p);
-        if (p.ScreenWidth == was) return;
+        if (_listVisible || p.ScreenWidth == was) return;
 
         if (look.Sheet is { } sheet)
             Log.Info($"{p.Window.Label} 挂着的附属弹窗（{(int)sheet.Width}×{(int)sheet.Height}）要 {p.ScreenWidth} 宽的屏，换档重新铺满");

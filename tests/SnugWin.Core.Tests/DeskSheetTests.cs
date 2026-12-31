@@ -171,9 +171,11 @@ public sealed class DeskSheetTests
         public Task<bool> ZoomAsync(WindowKey window, int steps) => Task.FromResult(true);
         public Task<IReadOnlyList<WindowInfo>> ShownWindowsAsync(int pid) =>
             Task.FromResult<IReadOnlyList<WindowInfo>>(Array.Empty<WindowInfo>());
-        public Task<WindowInfo?> AskingWindowAsync(int pid) => Task.FromResult<WindowInfo?>(null);
-        public Task<bool> CloseAsync(WindowKey window) => Task.FromResult(Frames.Remove(window));
-        public Task<RectD?> CloseButtonAsync(WindowKey window) => Task.FromResult<RectD?>(null);
+        public Func<WindowInfo?>? Asking { get; set; }
+        public Task<WindowInfo?> AskingWindowAsync(int pid) => Task.FromResult(Asking?.Invoke());
+        public Task<bool> CloseAsync(WindowKey window) => Task.FromResult(Asking is not null || Frames.Remove(window));
+        public Task<RectD?> CloseButtonAsync(WindowKey window) =>
+            Task.FromResult<RectD?>(new(Frames[window].MaxX - 40, Frames[window].Y, 40, 30));
         public Task<Dictionary<WindowKey, RectD>> FramesAsync(int pid) => Task.FromResult(new Dictionary<WindowKey, RectD>(Frames));
         public Task<Dictionary<WindowKey, RectD>> SnapshotAsync() => Task.FromResult(new Dictionary<WindowKey, RectD>(Frames));
         public Task RestoreAsync(IReadOnlyDictionary<WindowKey, RectD> snapshot, WindowKey? except) => Task.CompletedTask;
@@ -233,6 +235,81 @@ public sealed class DeskSheetTests
         {
             try { Directory.Delete(_tempDir, recursive: true); } catch { }
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancelSavePrompt_RestoresCloseButtonAndKeepsItThroughRefill(bool quit)
+    {
+        using var rig = new Rig();
+        await rig.ReadyAsync();
+        int reads = 0;
+        rig.Windows.Asking = () => ++reads == 1 ? Explorer : null;
+        bool sawPrompt = false, intercepted = false;
+        rig.Desk.StateChanged += state =>
+        {
+            if (state.Placed is null || (state.Closing.Count == 0 && state.Quitting.Count == 0)) return;
+            sawPrompt = true;
+            intercepted |= state.CloseButton is not null;
+        };
+        if (quit) rig.Desk.Quit(new(new("explorer.exe", "Explorer", null), Explorer.Key.Pid, [Explorer]));
+        else rig.Desk.Close(Explorer);
+        await rig.Desk.IdleAsync();
+        Assert.True(sawPrompt);
+        Assert.False(intercepted);
+        Assert.Empty(rig.Desk.State.Closing);
+        Assert.Empty(rig.Desk.State.Quitting);
+        Assert.Equal(Explorer.Key.Handle, rig.Desk.State.CloseButton?.WindowHandle);
+        rig.Windows.AttachSheet(Explorer.Key, OpenPanel);
+        await rig.VerifyAsync();
+        Assert.True(rig.Displays.Widths[101] > 540);
+        Assert.Equal(rig.Windows.Frames[Explorer.Key], rig.Desk.State.CloseButton?.WindowFrame);
+        rig.Windows.DetachSheet(Explorer.Key);
+        await rig.VerifyAsync();
+        Assert.Equal(rig.PhoneArea, rig.Desk.State.CloseButton?.WindowFrame);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EndSessionDuringSavePrompt_RechecksAfterDialogAndUnreadableStateClear(bool refill)
+    {
+        using var rig = new Rig();
+        rig.Desk.SetRemote(true);
+        await rig.ReadyAsync();
+        int reads = 0;
+        rig.Windows.Asking = () => ++reads <= 4 ? Explorer : null;
+        bool ended = false;
+        rig.Desk.StateChanged += state =>
+        {
+            if (ended || state.Placed is null || !state.Closing.Contains(Explorer.Key)) return;
+            ended = true;
+            rig.Desk.SetRemote(false);
+        };
+        rig.Desk.Close(Explorer);
+        await rig.Desk.IdleAsync();
+        Assert.True(ended);
+        Assert.Empty(rig.Desk.State.Closing);
+        Assert.Equal(1, reads);
+        Assert.Null(rig.Desk.State.CloseButton);
+        rig.Desk.SetRemote(true);
+        await rig.VerifyAsync();
+        Assert.Null(rig.Desk.State.CloseButton);
+        rig.Windows.Asking = null;
+        rig.Windows.AttachSheet(Explorer.Key, new SizeD(320, 140));
+        await rig.VerifyAsync();
+        Assert.Null(rig.Desk.State.CloseButton);
+        rig.Windows.DetachSheet(Explorer.Key);
+        rig.Windows.Block();
+        await rig.VerifyAsync();
+        Assert.Null(rig.Desk.State.CloseButton);
+        rig.Windows.Block(false);
+        if (refill) rig.Desk.DisplaysChanged();
+        else rig.Desk.VerifyPlacement();
+        await rig.Desk.IdleAsync();
+        Assert.Equal(Explorer.Key.Handle, rig.Desk.State.CloseButton?.WindowHandle);
+        Assert.Equal(rig.PhoneArea, rig.Desk.State.CloseButton?.WindowFrame);
     }
 
     [Theory]

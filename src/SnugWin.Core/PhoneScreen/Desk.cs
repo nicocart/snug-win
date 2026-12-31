@@ -25,7 +25,7 @@ public sealed class DeskPlacement
     /// <summary>Last settled frame together with the screen width step it was filled at.</summary>
     public (RectD Frame, int Width)? Settled { get; set; }
     public HashSet<WindowKey> Known { get; }
-    public bool Asking { get; }
+    public bool Asking { get; set; }
 
     public DeskPlacement(
         WindowInfo window,
