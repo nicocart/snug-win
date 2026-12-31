@@ -278,7 +278,7 @@ internal sealed class TouchDesk : IDeskMode
         var look = await _env.Windows.LookAsync(p.Window.Key);
         if (look is null && await _env.Windows.WithdrawnAsync(p.Window.Key))
         {
-            await LostOutsideAsync(p, "被 App 收起来了（点关闭只是收起来），算在外部关闭");
+            await LostOutsideAsync(p, closed: false);
             return;
         }
         if (look is not null)
@@ -472,7 +472,7 @@ internal sealed class TouchDesk : IDeskMode
         if (_placement is not { } p) return;
         if (!await _env.Windows.ExistsAsync(p.Window.Key))
         {
-            await LostOutsideAsync(p, "在外部关闭");
+            await LostOutsideAsync(p, closed: true);
             return;
         }
         if (_listVisible) return;
@@ -486,7 +486,7 @@ internal sealed class TouchDesk : IDeskMode
             return;
         if (!await _env.Windows.ExistsAsync(p.Window.Key))
         {
-            await LostOutsideAsync(p, "在外部关闭");
+            await LostOutsideAsync(p, closed: true);
             return;
         }
         if (await _env.Windows.IsShownAsync(p.Window.Key))
@@ -496,7 +496,7 @@ internal sealed class TouchDesk : IDeskMode
         }
         if (await _env.Windows.WithdrawnAsync(p.Window.Key))
         {
-            await LostOutsideAsync(p, "被 App 收起来了（点关闭只是收起来），算在外部关闭");
+            await LostOutsideAsync(p, closed: false);
             return;
         }
         Log.Info($"屏上的 {p.Window.Label} 不在屏上了（最小化或 App 被隐藏），回到 App 资源库");
@@ -505,15 +505,24 @@ internal sealed class TouchDesk : IDeskMode
         await MatchWidthAsync();
     }
 
-    private async Task LostOutsideAsync(DeskPlacement p, string how)
+    private async Task LostOutsideAsync(DeskPlacement p, bool closed)
     {
+        string how = closed ? "在外部关闭" : "被 App 收起来了（点关闭只是收起来），算在外部关闭";
         Log.Info($"屏上的 {p.Window.Label}（窗口 {p.Window.Key.Handle}）{how}，回到 App 资源库");
         SetPlacement(null);
         _listVisible = true;
         SyncMode();
-        var known = new HashSet<WindowKey>(p.Known) { p.Window.Key };
-        _replaced = new(p.Window.Key.Pid, known, _env.Timeline.Now + ReplaceWait);
-        await DeskCore.LeaveBehindAsync(_env, p.Record, _ledger, _core.SetNotice);
+        // A separate Windows save dialog has its own HWND. Its disappearance does
+        // not make the next document a replacement, even if the frame matches.
+        if (!p.Asking)
+        {
+            var known = new HashSet<WindowKey>(p.Known) { p.Window.Key };
+            _replaced = new(p.Window.Key.Pid, known, _env.Timeline.Now + ReplaceWait);
+        }
+        if (closed && p.Asking && p.Record.Zoom == 0)
+            DeskCore.SettleLedger(_ledger);
+        else
+            await DeskCore.LeaveBehindAsync(_env, p.Record, _ledger, _core.SetNotice);
         await MatchWidthAsync();
     }
 

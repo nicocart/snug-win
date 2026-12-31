@@ -170,7 +170,8 @@ public sealed class DeskSheetTests
 
         public Task<bool> ZoomAsync(WindowKey window, int steps) => Task.FromResult(true);
         public Task<IReadOnlyList<WindowInfo>> ShownWindowsAsync(int pid) =>
-            Task.FromResult<IReadOnlyList<WindowInfo>>(Array.Empty<WindowInfo>());
+            Task.FromResult<IReadOnlyList<WindowInfo>>(Frames.Keys.Where(k => k.Pid == pid)
+                .Select(k => Explorer with { Key = k }).ToList());
         public Func<WindowInfo?>? Asking { get; set; }
         public Task<WindowInfo?> AskingWindowAsync(int pid) => Task.FromResult(Asking?.Invoke());
         public Task<bool> CloseAsync(WindowKey window) => Task.FromResult(Asking is not null || Frames.Remove(window));
@@ -184,7 +185,7 @@ public sealed class DeskSheetTests
     private sealed class FakeApps : IAppControl
     {
         public Task<int?> PidOfAsync(AppInfo app) => Task.FromResult<int?>(null);
-        public Task<IReadOnlyList<int>> PidsAsync(string appId) => Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>());
+        public Task<IReadOnlyList<int>> PidsAsync(string appId) => Task.FromResult<IReadOnlyList<int>>([Explorer.Key.Pid]);
         public Task<int?> OpenAsync(AppInfo app) => Task.FromResult<int?>(null);
         public Task<bool> NewWindowAsync(int pid) => Task.FromResult(false);
         public Task<bool> QuitAsync(int pid) => Task.FromResult(true);
@@ -235,6 +236,32 @@ public sealed class DeskSheetTests
         {
             try { Directory.Delete(_tempDir, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task DisappearingSeparateSaveDialog_DoesNotClaimTheNextDocument()
+    {
+        using var rig = new Rig();
+        rig.Desk.SetRemote(true);
+        await rig.ReadyAsync();
+        var dialog = Explorer with { Key = new(Explorer.Key.Pid, 9), Title = "Save" };
+        rig.Windows.Frames[dialog.Key] = new(50, 50, 400, 220);
+        rig.Windows.Asking = () =>
+        {
+            if (rig.Desk.State.Placed is null) return dialog;
+            rig.Windows.Frames.Remove(dialog.Key);
+            return null;
+        };
+        rig.Desk.Close(Explorer);
+        await rig.Desk.IdleAsync();
+        await rig.VerifyAsync();
+        var next = new WindowKey(Explorer.Key.Pid, 10);
+        var home = rig.PhoneArea.OffsetBy(-2500, 60);
+        rig.Windows.Frames[next] = home;
+        rig.Desk.CheckReturns();
+        await rig.Desk.IdleAsync();
+        Assert.Null(rig.Desk.State.Placed);
+        Assert.Equal(home, rig.Windows.Frames[next]);
     }
 
     [Theory]
