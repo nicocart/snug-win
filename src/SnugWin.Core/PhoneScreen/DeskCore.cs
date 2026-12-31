@@ -34,7 +34,8 @@ internal sealed class DeskCore
     public string ScreenName { get; set; }
     public ScreenFit Fit { get; set; }
     public DeskEnvironment Env { get; }
-    public uint? DisplayId { get; set; }
+    // A suspended output still has an ownership receipt, but cannot host windows.
+    public uint? DisplayId => State.ScreenPhase == PhoneScreenPhase.Ready ? State.DisplayId : null;
     public bool Wanted { get; set; }
 
     public IPhoneDisplays Displays => Env.Displays;
@@ -75,7 +76,8 @@ internal sealed class DeskCore
         State = State with { Mode = mode };
 
     public void SetNotice(DeskNotice? notice) =>
-        State = State with { Notice = notice };
+        State = State with { Notice = State.SettlementFailed && notice is DeskNotice.ScreenNotReady
+            ? new DeskNotice.SettlementFailed() : notice };
 
     public void UpdateQuitting(Func<HashSet<int>, HashSet<int>> mutate)
     {

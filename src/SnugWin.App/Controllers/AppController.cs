@@ -1840,6 +1840,8 @@ public sealed class AppController : ILogSink
     public string GetStatusSummary()
     {
         if (!IsDriverPipeAvailable) return "未检测到虚拟屏驱动";
+        if (_desks.Wishes.FirstOrDefault(w => _desks.StateOf(w.Id)?.SettlementFailed == true) is { } failed)
+            return $"「{failed.Name}」布局整理失败，请关闭该屏幕后重新启用";
         if (_screensUnseenBy is { } unseenRemote)
             return $"重新连接 {unseenRemote.DisplayName} 以识别新屏幕";
         var readyCount = _desks.Wishes.Count(w => _desks.StateOf(w.Id)?.ScreenPhase == PhoneScreenPhase.Ready);

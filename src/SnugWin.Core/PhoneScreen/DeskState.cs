@@ -35,6 +35,7 @@ public abstract record DeskNotice
     public sealed record WindowUnresponsive(string App) : DeskNotice;
     public sealed record RecordUnwritable : DeskNotice;
     public sealed record ScreenNotReady : DeskNotice;
+    public sealed record SettlementFailed : DeskNotice;
     public sealed record OpenFailed(string App) : DeskNotice;
     public sealed record NoNewWindow(string App) : DeskNotice;
     public sealed record NoWindow(string App) : DeskNotice;
@@ -81,6 +82,7 @@ public sealed record PhoneDeskState
     private static readonly IReadOnlySet<WindowKey> EmptyKeys = new HashSet<WindowKey>();
 
     public PhoneScreenPhase ScreenPhase { get; init; } = PhoneScreenPhase.Off;
+    public bool SettlementFailed { get; init; }
     public uint? DisplayId { get; init; }
     public DeskWork? Work { get; init; }
     public DeskNotice? Notice { get; init; }

@@ -52,7 +52,6 @@ public sealed class PhoneDesk
     private int _offlineAttempts;
     private bool _offlineRebuildUsed;
     private bool _recoveringDisplay;
-    private bool _settleFailed;
     private CancellationTokenSource? _pendingRetryCts;
     private volatile Task? _pendingRetryTask;
     private int _failures;
@@ -589,7 +588,7 @@ public sealed class PhoneDesk
     {
         if (Equals(fit, _core.Fit)) return;
         _core.Fit = fit;
-        if (_core.State.ScreenPhase == PhoneScreenPhase.Off) return;
+        if (_core.State.ScreenPhase == PhoneScreenPhase.Off || _core.State.SettlementFailed) return;
         DeskTicket? ticket = _core.State.Work is null && _display is not null
             ? _core.Begin(new DeskWork(DeskWorkKind.Reshaping))
             : null;
@@ -600,11 +599,11 @@ public sealed class PhoneDesk
                 _core.Start(t);
             try
             {
-                if (_display is { } d && !Equals(_env.Displays.FitOf(d.Id), _core.Fit))
+                if (_core.DisplayId is { } id && !Equals(_env.Displays.FitOf(id), _core.Fit))
                 {
                     if (ticket is null)
                         _core.Start(new DeskWork(DeskWorkKind.Reshaping));
-                    await ReshapeAsync(d.Id);
+                    await ReshapeAsync(id);
                 }
             }
             finally
@@ -784,7 +783,7 @@ public sealed class PhoneDesk
             await _core.EvacuateStrayWindowsAsync(_mode.Held);
 
         // Publish the inactive state before awaiting the UI, so queued refreshes cannot reopen panels.
-        _core.State = _core.State with { ScreenPhase = PhoneScreenPhase.Off, DisplayId = null };
+        _core.State = _core.State with { ScreenPhase = PhoneScreenPhase.Off, DisplayId = null, SettlementFailed = false };
         if (_env.ClearPanelsAsync is { } clearPanels)
             await clearPanels(ScreenId);
     }
@@ -831,8 +830,6 @@ public sealed class PhoneDesk
     private void SetDisplay((uint Id, double BornAt)? next)
     {
         _display = next;
-        _settleFailed = false;
-        _core.DisplayId = next?.Id;
         _core.ResetScaleRestoreCooldown();
     }
 
@@ -851,7 +848,7 @@ public sealed class PhoneDesk
 
     private async Task RecoverOfflineDisplayAsync()
     {
-        if (_settleFailed || !_core.Wanted || _core.State.Dismissed || _display is not { } current
+        if (_core.State.SettlementFailed || !_core.Wanted || _core.State.Dismissed || _display is not { } current
             || _core.State.ScreenPhase is not (PhoneScreenPhase.Ready or PhoneScreenPhase.Suspended)) return;
 
         bool online = _env.Displays.IsAttachedToDesktop(current.Id);
@@ -970,12 +967,12 @@ public sealed class PhoneDesk
             // Retrying creation here would leave an untracked output on the desktop.
             if (_display is { } created)
             {
-                _settleFailed = true;
                 _core.State = _core.State with
                 {
                     ScreenPhase = PhoneScreenPhase.Suspended,
+                    SettlementFailed = true,
                     DisplayId = created.Id,
-                    Notice = new DeskNotice.ScreenNotReady()
+                    Notice = new DeskNotice.SettlementFailed()
                 };
                 Log.Error($"加屏后整理失败，保留虚拟屏 #{created.Id}，请关闭后重新启用：{ex.GetType().Name}");
                 return;

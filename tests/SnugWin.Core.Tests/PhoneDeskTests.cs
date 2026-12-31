@@ -176,8 +176,9 @@ public sealed class PhoneDeskTests : IDisposable
     {
         public Task<int?> PidOfAsync(AppInfo app) => Task.FromResult<int?>(null);
         public Task<IReadOnlyList<int>> PidsAsync(string appId) => Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>());
-        public Task<int?> OpenAsync(AppInfo app) => Task.FromResult<int?>(null);
-        public Task<bool> NewWindowAsync(int pid) => Task.FromResult(false);
+        public int Launches { get; private set; }
+        public Task<int?> OpenAsync(AppInfo app) { Launches++; return Task.FromResult<int?>(null); }
+        public Task<bool> NewWindowAsync(int pid) { Launches++; return Task.FromResult(false); }
         public Task<bool> QuitAsync(int pid) => Task.FromResult(true);
         public Task<bool> ForceQuitAsync(int pid) => Task.FromResult(true);
         public Task<bool> IsRunningAsync(int pid) => Task.FromResult(true);
@@ -468,9 +469,63 @@ public sealed class PhoneDeskTests : IDisposable
     }
 
     [Theory]
+    [InlineData(ScreenBehavior.Touch, "pull")]
+    [InlineData(ScreenBehavior.Desktop, "pull")]
+    [InlineData(ScreenBehavior.Touch, "open")]
+    [InlineData(ScreenBehavior.Desktop, "open")]
+    [InlineData(ScreenBehavior.Touch, "new")]
+    [InlineData(ScreenBehavior.Touch, "fit")]
+    public async Task PersistentSettleFailure_OnlyAllowsRetirementUntilReenabled(ScreenBehavior mode, string operation)
+    {
+        var displays = new FakeDisplays();
+        var windows = new FakeWindows { OnRestore = n => { if (n <= 2) throw new IOException(); } };
+        var apps = new FakeApps();
+        var desk = new PhoneDesk(displays, windows, apps, _paths, new FakeTimeline(), behavior: mode);
+        var editor = new WindowInfo(new(42, 99), "Editor", "edit.exe", "file");
+        windows.Frames[editor.Key] = new(20, 20, 600, 400);
+        desk.SetWanted(true);
+        await desk.IdleAsync();
+        var id = displays.ActiveId;
+        Assert.NotNull(id);
+        Assert.Equal(PhoneScreenPhase.Suspended, desk.State.ScreenPhase);
+        Assert.IsType<DeskNotice.SettlementFailed>(desk.State.Notice);
+        desk.DismissNotice();
+        desk.DisplaysChanged();
+        desk.SettleDisplays();
+        if (operation == "open") desk.Open(new("edit.exe", "Editor", null));
+        if (operation == "new") desk.NewWindow(new(new("edit.exe", "Editor", null), 42, [editor]));
+        if (operation == "pull") desk.Pull(editor);
+        if (operation == "fit") desk.SetFit(new ScreenFit(2.1));
+        await desk.IdleAsync();
+        Assert.Empty(windows.Moves);
+        Assert.Equal(0, apps.Launches);
+        Assert.Equal(ScreenFit.Standard, displays.CurrentFit);
+        Assert.Null(desk.State.Placed);
+        Assert.Empty(desk.State.Brought);
+        Assert.True(desk.State.SettlementFailed);
+        if (operation != "fit") Assert.IsType<DeskNotice.SettlementFailed>(desk.State.Notice);
+        Assert.Equal(1, displays.CreateCount);
+        Assert.Equal(0, displays.Reactivations);
+        Assert.Equal(id, desk.State.DisplayId);
+        Assert.Equal(0, displays.RetireCount);
+        desk.DismissScreen();
+        await desk.IdleAsync();
+        Assert.Equal(1, displays.RetireCount);
+        Assert.Null(displays.ActiveId);
+        desk.ReenterScreen();
+        await desk.IdleAsync();
+        Assert.Equal(2, displays.CreateCount);
+        Assert.Equal(PhoneScreenPhase.Ready, desk.State.ScreenPhase);
+        Assert.False(desk.State.SettlementFailed);
+        Assert.Null(desk.State.Notice);
+        Assert.NotEqual(id, desk.State.DisplayId);
+    }
+
+    [Theory]
     [InlineData("cancel")]
     [InlineData("safety")]
     [InlineData("detached")]
+    [InlineData("exclusive")]
     public async Task SettleInterrupted_DoesNotRetryOrForgetTheDisplay(string reason)
     {
         var displays = new FakeDisplays();
@@ -481,7 +536,8 @@ public sealed class PhoneDeskTests : IDisposable
                 if (n != 1) return;
                 if (reason == "cancel") throw new OperationCanceledException();
                 if (reason == "safety") throw new PhoneScreenException(PhoneScreenErrorKind.CreateFailed, "unsafe", isSafetyAbort: true);
-                displays.Detached = true;
+                if (reason == "exclusive") displays.RemoteExclusive = true;
+                else displays.Detached = true;
                 throw new IOException();
             }
         };

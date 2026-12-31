@@ -545,6 +545,7 @@ public partial class PhoneHomeWindow : Window
             DeskNotice.WindowUnresponsive u => ($"{u.App} 无响应", "可能正忙，请稍后再试（或以管理员身份运行）"),
             DeskNotice.RecordUnwritable => ("无法保存原位置", "为确保能放回原处，窗口未移动"),
             DeskNotice.ScreenNotReady => ("此屏幕未就绪", "屏幕正在调整，请稍后再试"),
+            DeskNotice.SettlementFailed => ("布局整理失败", "请关闭此屏幕后重新启用"),
             DeskNotice.OpenFailed o => ($"无法打开 {o.App}", "请稍后再试"),
             DeskNotice.NoNewWindow n => ($"{n.App} 无法新建窗口", "可点 App 打开已有窗口"),
             DeskNotice.NoWindow n => ($"未找到 {n.App} 的窗口", "App 已打开，但没有可显示的窗口"),

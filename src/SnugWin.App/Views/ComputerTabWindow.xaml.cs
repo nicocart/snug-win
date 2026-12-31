@@ -81,6 +81,7 @@ public partial class ComputerTabWindow : Window
         DeskNotice.WindowUnresponsive u => $"{u.App} 无响应",
         DeskNotice.RecordUnwritable => "无法保存原位置",
         DeskNotice.ScreenNotReady => "屏幕未就绪",
+        DeskNotice.SettlementFailed => "布局整理失败，请关闭此屏幕后重新启用",
         DeskNotice.OpenFailed o => $"无法打开 {o.App}",
         DeskNotice.NoWindow n => $"未找到 {n.App} 的窗口",
         _ => "App 资源库"

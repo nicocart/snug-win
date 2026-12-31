@@ -379,6 +379,7 @@ public partial class ComputerLibraryWindow : Window
                 DeskNotice.WindowUnresponsive u => ($"{u.App} 无响应", "可能正忙，请稍后再试"),
                 DeskNotice.RecordUnwritable => ("无法保存原位置", "为确保能放回原处，窗口未移动"),
                 DeskNotice.ScreenNotReady => ("屏幕未就绪", "屏幕正在调整，请稍后再试"),
+                DeskNotice.SettlementFailed => ("布局整理失败", "请关闭此屏幕后重新启用"),
                 DeskNotice.OpenFailed o => ($"无法打开 {o.App}", "请稍后再试"),
                 DeskNotice.NoWindow n => ($"未找到 {n.App} 的窗口", "App 已打开，但没有可显示的窗口"),
                 _ => ("提示", string.Empty)
