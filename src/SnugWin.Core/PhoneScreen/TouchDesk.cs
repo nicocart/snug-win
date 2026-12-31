@@ -24,7 +24,8 @@ internal sealed class TouchDesk : IDeskMode
     private DeskPlacement? _placement;
     private bool _listVisible = true;
     private CloseButton? _closeButton;
-    private (int Pid, HashSet<WindowKey> Known, double Until)? _replaced;
+    private sealed record Replacement(int Pid, HashSet<WindowKey> Known, double Until);
+    private volatile Replacement? _replaced;
 
     public ScreenBehavior Behavior => ScreenBehavior.Touch;
     public ZoomGroup ZoomGroup { get; set; }
@@ -32,8 +33,8 @@ internal sealed class TouchDesk : IDeskMode
     public DeskPlacement? Placement => _placement;
     public WindowKey? PlacedWindowKey => _placement?.Window.Key;
     public bool ListVisible => _listVisible;
-    public bool HasPendingReturns => _replaced is not null || _env.LeftBehind.Entries.Count > 0;
-    public bool AwaitsReturn => _core.Wanted && _placement is null && _core.DisplayId is not null;
+    public bool WatchesReplacement => _replaced is not null;
+    public bool AwaitsReturn => _core.Wanted && !_core.State.Dismissed && _placement is null && _core.DisplayId is not null;
 
     public IReadOnlySet<WindowKey> Held =>
         _placement is { } p ? new HashSet<WindowKey> { p.Window.Key } : new HashSet<WindowKey>();
@@ -80,6 +81,7 @@ internal sealed class TouchDesk : IDeskMode
             _core.SetNotice(new DeskNotice.ScreenNotReady());
             return;
         }
+        StopWatchingReplacement();
         if (_placement?.Window.Key == window.Key)
         {
             await RevealAsync();
@@ -393,7 +395,11 @@ internal sealed class TouchDesk : IDeskMode
     public Task<bool> ReturnCurrentAsync(bool restoringState = true) =>
         _placement is { } p ? ReturnToOriginalAsync(p, restoringState) : Task.FromResult(true);
 
-    public async Task ReturnAllAsync() => _ = await ReturnCurrentAsync();
+    public async Task ReturnAllAsync()
+    {
+        StopWatchingReplacement();
+        await ReturnCurrentAsync();
+    }
 
     public async Task VacateAsync()
     {
@@ -401,7 +407,6 @@ internal sealed class TouchDesk : IDeskMode
         _placement = null;
         _closeButton = null;
         _listVisible = true;
-        _replaced = null;
         SyncMode();
         _core.SetNotice(null);
     }
@@ -494,81 +499,32 @@ internal sealed class TouchDesk : IDeskMode
         _listVisible = true;
         SyncMode();
         var known = new HashSet<WindowKey>(p.Known) { p.Window.Key };
-        _replaced = (p.Window.Key.Pid, known, _env.Timeline.Now + ReplaceWait);
+        _replaced = new(p.Window.Key.Pid, known, _env.Timeline.Now + ReplaceWait);
         await DeskCore.LeaveBehindAsync(_env, p.Record, _ledger, _core.SetNotice);
         await MatchWidthAsync();
     }
 
-    public async Task FollowReplacementAsync()
+    public void StopWatchingReplacement() => _replaced = null;
+
+    public async Task<WindowInfo?> NextReplacementAsync(HashSet<WindowKey> claimed, Func<WindowKey, bool> busy)
     {
-        if (_replaced is not { } r) return;
-        if (_placement is not null || _env.Timeline.Now >= r.Until)
+        if (_replaced is not { } r) return null;
+        if (!_core.Wanted || _placement is not null || _env.Timeline.Now >= r.Until)
         {
-            _replaced = null;
-            return;
+            StopWatchingReplacement();
+            return null;
         }
-        if (_core.DisplayId is null) return;
-        var next = (await _env.Windows.ShownWindowsAsync(r.Pid)).FirstOrDefault(w => !r.Known.Contains(w.Key));
-        if (next is null) return;
-        Log.Info($"{next.AppName} 换了个窗口，接着放上触摸屏：{next.Label}");
-        if (await PlaceOnItsOwnAsync(next)) _replaced = null;
+        // A sibling may release its window before our next poll. It still isn't a new window.
+        r.Known.UnionWith(claimed.Where(k => k.Pid == r.Pid));
+        if (!AwaitsReturn) return null;
+        var shown = await _env.Windows.ShownWindowsAsync(r.Pid);
+        if (_replaced != r || _env.Timeline.Now >= r.Until) return null;
+        return shown.FirstOrDefault(w => !r.Known.Contains(w.Key) && !busy(w.Key));
     }
 
-    public async Task TakeBackReturnedAsync()
+    public async Task PlaceOnItsOwnAsync(WindowInfo window)
     {
-        _env.LeftBehind.Prune(DateTimeOffset.Now);
-        await RepayAppWideZoomAsync();
-        var skip = new HashSet<WindowKey>();
-        if (_placement is { } pl) skip.Add(pl.Window.Key);
-        if (_ledger.Pending() is { } pend) skip.Add(pend.Window);
-
-        var appIds = _env.LeftBehind.Entries.Select(e => e.Record.AppId).Where(id => id is not null).Distinct().ToList();
-        foreach (var appId in appIds)
-        {
-            foreach (int pid in await _env.Apps.PidsAsync(appId!))
-            {
-                var frames = await _env.Windows.FramesAsync(pid);
-                var candidates = frames.Where(kv => !skip.Contains(kv.Key) && _env.LeftBehind.Awaits(appId!, kv.Key, kv.Value.Size))
-                    .ToDictionary(kv => kv.Key, kv => kv.Value);
-                if (candidates.Count == 0) continue;
-                foreach (var win in await _env.Windows.ShownWindowsAsync(pid))
-                {
-                    if (!candidates.TryGetValue(win.Key, out var frame)) continue;
-                    if (_env.LeftBehind.Match(win, frame) is not { } idx) continue;
-                    await TakeBackAsync(idx, win, frame);
-                    return;
-                }
-            }
-        }
-    }
-
-    private async Task TakeBackAsync(int index, WindowInfo window, RectD frame)
-    {
-        if (_core.Wanted && _placement is null && _core.DisplayId is { } id && _env.Displays.BoundsOf(id)?.Contains(frame.Center) == true)
-        {
-            await PlaceOnItsOwnAsync(window);
-            return;
-        }
-        var entry = _env.LeftBehind.Entries[index];
-        var owed = entry.ReturnedAs(window.Key);
-        if (owed.Zoom != 0)
-        {
-            if (!await _env.Windows.ZoomAsync(window.Key, -owed.Zoom)) return;
-            entry.Record.Zoom = 0;
-            _env.SaveLeftBehind();
-        }
-        if ((await _env.Windows.LookAsync(window.Key))?.FullScreen == true)
-            await _env.Windows.SetFullScreenAsync(window.Key, false);
-        if (await _env.Windows.MoveAsync(window.Key, owed.Original) is not { } got) return;
-        string how = entry.Record.Window == window.Key ? "同一个窗口" : "换了编号，大小是 Snug 铺成的";
-        _env.LeftBehind.RemoveAt(index);
-        _env.SaveLeftBehind();
-        Log.Info($"{window.Label}（窗口 {window.Key.Handle}，{how}）回来了，放回原位 {got.Short}");
-    }
-
-    private async Task<bool> PlaceOnItsOwnAsync(WindowInfo window)
-    {
-        if (_core.State.Work is not null) return false;
+        if (!AwaitsReturn || _core.State.Work is not null) return;
         _core.Start(new DeskWork(DeskWorkKind.Placing, window.Label));
         try
         {
@@ -576,27 +532,7 @@ internal sealed class TouchDesk : IDeskMode
         }
         finally
         {
-            if (_core.State.Work?.Kind is DeskWorkKind.Placing or DeskWorkKind.Zooming)
-                _core.End();
+            _core.End();
         }
-        return true;
-    }
-
-    private async Task RepayAppWideZoomAsync()
-    {
-        bool changed = false;
-        for (int i = 0; i < _env.LeftBehind.Entries.Count; i++)
-        {
-            var e = _env.LeftBehind.Entries[i];
-            if (e.Scope != ZoomScope.App || e.Record.Zoom == 0) continue;
-            if (await _env.Apps.IsRunningAsync(e.Record.Window.Pid))
-            {
-                if ((await _env.Windows.ShownWindowsAsync(e.Record.Window.Pid)).Count == 0 || !await DeskCore.RepayAppZoomAsync(_env, e.Record))
-                    continue;
-            }
-            e.Record.Zoom = 0;
-            changed = true;
-        }
-        if (changed) _env.SaveLeftBehind();
     }
 }

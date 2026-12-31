@@ -64,7 +64,7 @@ public sealed class DeskSet
             apps,
             timeline ?? new SystemTimeline(),
             paths,
-            defaultZoom);
+            defaultZoom) { CheckAllReturns = CheckReturns };
     }
 
     public PhoneDeskState? StateOf(string screenId) =>
@@ -331,8 +331,107 @@ public sealed class DeskSet
 
     public void CheckReturns()
     {
-        foreach (var desk in _desks.Values)
-            desk.CheckReturns();
+        if (_env.LeftBehind.Entries.Count == 0 && !_desks.Values.Any(d => d.Mode is TouchDesk { WatchesReplacement: true }))
+            return;
+        var desks = _desks.Values.ToArray();
+        _ = _lane.RunCoalesced(() => CheckReturnsAsync(_env, desks, IsResidentDesk));
+    }
+
+    internal static async Task CheckReturnsAsync(DeskEnvironment env, PhoneDesk[] desks, Func<string, bool> isResident)
+    {
+        bool Busy(WindowKey key) => desks.Any(d => d.State.Quitting.Contains(key.Pid) || d.State.Closing.Contains(key));
+        bool IdleResident(PhoneDesk desk) => !desk.Remote && isResident(desk.ScreenId);
+        bool Working() => desks.Any(d => d.State.Work is not null);
+        if (Working()) return;
+
+        // A retired or unresponsive screen can still own a pending restoration on disk.
+        var claimed = desks.SelectMany(d => d.Mode.Held).ToHashSet();
+        foreach (string id in env.Paths.EnumeratePendingScreenIds())
+        {
+            if (new RestoreRecordStore<PhoneRecord>(env.Paths.RecordFileForScreen(id)).Pending() is { } pending)
+                claimed.Add(pending.Window);
+            if (new JsonFileStore<List<PhoneRecord>>(env.Paths.BroughtFileForScreen(id)).LoadOrQuarantine() is { } brought)
+                claimed.UnionWith(brought.Select(r => r.Window));
+        }
+
+        foreach (var desk in desks)
+        {
+            if (desk.Mode is not TouchDesk { WatchesReplacement: true } touch) continue;
+            if (IdleResident(desk))
+            {
+                touch.StopWatchingReplacement();
+                continue;
+            }
+            var next = await touch.NextReplacementAsync(claimed, Busy);
+            if (next is null || IdleResident(desk) || Working() || Busy(next.Key)) continue;
+            Log.Info($"{next.AppName} 换了个窗口，接着放上触摸屏：{next.Label}");
+            await touch.PlaceOnItsOwnAsync(next);
+            claimed.UnionWith(touch.Held);
+        }
+
+        if (env.LeftBehind.Entries.Count == 0 || Working()) return;
+        env.LeftBehind.Prune(DateTimeOffset.Now);
+        await RepayAppWideZoomAsync(env, Busy);
+        var appIds = env.LeftBehind.Entries.Select(e => e.Record.AppId).OfType<string>().Distinct();
+        foreach (var appId in appIds)
+        {
+            foreach (int pid in await env.Apps.PidsAsync(appId))
+            {
+                var frames = await env.Windows.FramesAsync(pid);
+                var candidates = frames.Where(kv => !claimed.Contains(kv.Key) && !Busy(kv.Key)
+                    && env.LeftBehind.Awaits(appId, kv.Key, kv.Value.Size)).ToDictionary();
+                if (candidates.Count == 0) continue;
+                foreach (var win in await env.Windows.ShownWindowsAsync(pid))
+                {
+                    if (!candidates.TryGetValue(win.Key, out var frame) || Busy(win.Key)) continue;
+                    if (env.LeftBehind.Match(win, frame) is not { } idx) continue;
+                    if (Working()) return;
+                    foreach (var desk in desks)
+                    {
+                        if (!desk.Remote || desk.Mode is not TouchDesk { AwaitsReturn: true } target
+                            || desk.State.DisplayId is not { } id || env.Displays.BoundsOf(id)?.Contains(frame.Center) != true)
+                            continue;
+                        await target.PlaceOnItsOwnAsync(win);
+                        return;
+                    }
+                    await RestoreReturnedAsync(env, idx, win, Busy);
+                    return;
+                }
+            }
+        }
+    }
+
+    private static async Task RestoreReturnedAsync(DeskEnvironment env, int index, WindowInfo window, Func<WindowKey, bool> busy)
+    {
+        var entry = env.LeftBehind.Entries[index];
+        var owed = entry.ReturnedAs(window.Key);
+        if (owed.Zoom != 0)
+        {
+            if (!await env.Windows.ZoomAsync(window.Key, -owed.Zoom)) return;
+            entry.Record.Zoom = 0;
+            env.SaveLeftBehind();
+        }
+        if (await env.Windows.LookAsync(window.Key) is { FullScreen: true } && !busy(window.Key))
+            await env.Windows.SetFullScreenAsync(window.Key, false);
+        if (busy(window.Key) || await env.Windows.MoveAsync(window.Key, owed.Original) is not { } got) return;
+        string how = entry.Record.Window == window.Key ? "同一个窗口" : "换了编号，大小是 Snug 铺成的";
+        env.LeftBehind.RemoveAt(index);
+        env.SaveLeftBehind();
+        Log.Info($"{window.Label}（窗口 {window.Key.Handle}，{how}）回来了，放回原位 {got.Short}");
+    }
+
+    private static async Task RepayAppWideZoomAsync(DeskEnvironment env, Func<WindowKey, bool> busy)
+    {
+        bool changed = false;
+        foreach (var e in env.LeftBehind.Entries)
+        {
+            if (e.Scope != ZoomScope.App || e.Record.Zoom == 0) continue;
+            if (await env.Apps.IsRunningAsync(e.Record.Window.Pid) && !await DeskCore.RepayAppZoomAsync(env, e.Record, busy))
+                continue;
+            e.Record.Zoom = 0;
+            changed = true;
+        }
+        if (changed) env.SaveLeftBehind();
     }
 
     public void SettleDisplays()

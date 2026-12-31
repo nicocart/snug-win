@@ -281,6 +281,8 @@ public sealed class MultiScreenSyncTests : IDisposable
     private sealed class FakeWindows : IWindowControl
     {
         public Dictionary<WindowKey, RectD> Frames { get; } = new();
+        public List<WindowKey> Moves { get; } = [];
+        public Action? OnShown { get; set; }
         public int ZoomDeltaTotal { get; private set; }
 
         public Task<bool> ExistsAsync(WindowKey window) => Task.FromResult(Frames.ContainsKey(window));
@@ -291,6 +293,7 @@ public sealed class MultiScreenSyncTests : IDisposable
         public Task<RectD?> MoveAsync(WindowKey window, RectD frame)
         {
             if (!Frames.ContainsKey(window)) return Task.FromResult<RectD?>(null);
+            Moves.Add(window);
             Frames[window] = frame;
             return Task.FromResult<RectD?>(frame);
         }
@@ -304,8 +307,12 @@ public sealed class MultiScreenSyncTests : IDisposable
             return Task.FromResult(true);
         }
 
-        public Task<IReadOnlyList<WindowInfo>> ShownWindowsAsync(int pid) =>
-            Task.FromResult<IReadOnlyList<WindowInfo>>(Array.Empty<WindowInfo>());
+        public Task<IReadOnlyList<WindowInfo>> ShownWindowsAsync(int pid)
+        {
+            OnShown?.Invoke();
+            return Task.FromResult<IReadOnlyList<WindowInfo>>(Frames.Keys.Where(k => k.Pid == pid)
+                .Select(k => Editor(k.Handle)).ToList());
+        }
 
         public Task<WindowInfo?> AskingWindowAsync(int pid) => Task.FromResult<WindowInfo?>(null);
         public Task<bool> CloseAsync(WindowKey window) => Task.FromResult(Frames.Remove(window));
@@ -318,12 +325,165 @@ public sealed class MultiScreenSyncTests : IDisposable
     private sealed class FakeApps : IAppControl
     {
         public Task<int?> PidOfAsync(AppInfo app) => Task.FromResult<int?>(null);
-        public Task<IReadOnlyList<int>> PidsAsync(string appId) => Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>());
+        public Task<IReadOnlyList<int>> PidsAsync(string appId) =>
+            Task.FromResult<IReadOnlyList<int>>(appId == "editor.exe" ? [42] : []);
         public Task<int?> OpenAsync(AppInfo app) => Task.FromResult<int?>(null);
         public Task<bool> NewWindowAsync(int pid) => Task.FromResult(false);
-        public Task<bool> QuitAsync(int pid) => Task.FromResult(true);
+        public Task<bool> QuitAsync(int pid) => Task.FromResult(false);
         public Task<bool> ForceQuitAsync(int pid) => Task.FromResult(true);
         public Task<bool> IsRunningAsync(int pid) => Task.FromResult(true);
+    }
+
+    private static WindowInfo Editor(ulong handle) => new(new(42, handle), "Editor", "editor.exe", handle.ToString());
+    private static readonly RectD Home = new(50, 40, 800, 600);
+    private static ScreenWish Wish(string id) => new(id, id, new PhoneChoice("Phone", new(1080, 1920)),
+        ScreenOrientation.Portrait, ScreenFit.Standard, ScreenBehavior.Touch);
+
+    private async Task<(DeskSet Desks, FakeWindows Windows)> ReadyAsync(params ScreenWish[] wishes)
+    {
+        var windows = new FakeWindows();
+        var desks = new DeskSet(new FakeMultiDisplays(), windows, new FakeApps(), _paths, new FakeTimeline(), defaultZoom: 0);
+        desks.SetRemote(true);
+        desks.SetWishes(wishes);
+        await desks.IdleAsync();
+        return (desks, windows);
+    }
+
+    private static async Task<RectD> LoseEditorAsync(DeskSet desks, FakeWindows windows, bool endFirst = false)
+    {
+        windows.Frames[Editor(1).Key] = Home;
+        desks.Pull("a", Editor(1));
+        await desks.IdleAsync();
+        if (endFirst) desks.SetRemote(false);
+        await desks.IdleAsync();
+        Assert.True(windows.Frames.Remove(Editor(1).Key, out var filled));
+        desks.VerifyPlacement();
+        await desks.IdleAsync();
+        Assert.Null(desks.StateOf("a")!.Placed);
+        windows.Moves.Clear();
+        return filled;
+    }
+
+    [Fact]
+    public async Task TwoTouchScreens_ClaimOneReplacementOnce()
+    {
+        var (desks, windows) = await ReadyAsync(Wish("a"), Wish("b"));
+        windows.Frames[Editor(2).Key] = Home;
+        desks.Pull("b", Editor(2));
+        await desks.IdleAsync();
+        await LoseEditorAsync(desks, windows);
+        windows.Frames.Remove(Editor(2).Key);
+        desks.VerifyPlacement();
+        await desks.IdleAsync();
+        windows.Frames[Editor(3).Key] = Home;
+        desks.CheckReturns();
+        await desks.IdleAsync();
+        Assert.Equal(Editor(3), desks.StateOf("a")!.Placed?.Window);
+        Assert.Null(desks.StateOf("b")!.Placed);
+        Assert.Equal([Editor(3).Key], windows.Moves);
+        Assert.False(File.Exists(_paths.RecordFileForScreen("b")));
+        desks.DeskForScreen("a")!.PutBack();
+        await desks.IdleAsync();
+        desks.CheckReturns();
+        await desks.IdleAsync();
+        Assert.Null(desks.StateOf("b")!.Placed);
+        Assert.Equal(Home, windows.Frames[Editor(3).Key]);
+    }
+
+    [Theory]
+    [InlineData("touch")]
+    [InlineData("desktop")]
+    [InlineData("placedFile")]
+    [InlineData("broughtFile")]
+    public async Task Replacement_SkipsOtherDesksAndPendingRecords(string owner)
+    {
+        var other = Wish("b") with { Behavior = owner == "desktop" ? ScreenBehavior.Desktop : ScreenBehavior.Touch };
+        var (desks, windows) = await ReadyAsync(Wish("a"), other);
+        var filled = await LoseEditorAsync(desks, windows);
+        var claimed = Editor(2);
+        windows.Frames[claimed.Key] = Home;
+        var record = new PhoneRecord { Window = claimed.Key, Original = Home };
+        if (owner == "placedFile")
+            new RestoreRecordStore<PhoneRecord>(_paths.RecordFileForScreen("retired")).Record(record);
+        else if (owner == "broughtFile")
+            new JsonFileStore<List<PhoneRecord>>(_paths.BroughtFileForScreen("retired")).Save([record]);
+        else
+            desks.Pull("b", claimed);
+        await desks.IdleAsync();
+        windows.Frames[claimed.Key] = filled;
+        windows.Frames[Editor(3).Key] = Home;
+        windows.Moves.Clear();
+        desks.DeskForScreen("a")!.CheckReturns();
+        await desks.IdleAsync();
+        Assert.Equal(Editor(3), desks.StateOf("a")!.Placed?.Window);
+        Assert.DoesNotContain(claimed.Key, windows.Moves);
+    }
+
+    [Theory]
+    [InlineData("mainBefore")]
+    [InlineData("mainAfter")]
+    [InlineData("reconnect")]
+    [InlineData("returned")]
+    [InlineData("prepared")]
+    [InlineData("preview")]
+    public async Task IdleResident_DoesNotAdoptNewOrReturningWindows(string scenario)
+    {
+        bool preview = scenario == "preview";
+        var (desks, windows) = await ReadyAsync(Wish("a") with
+        {
+            IsMain = !preview && scenario != "prepared", Prepared = scenario == "prepared"
+        });
+        if (preview) desks.SetRemote(false);
+        var filled = await LoseEditorAsync(desks, windows, endFirst: scenario == "mainAfter");
+        desks.SetRemote(false);
+        await desks.IdleAsync();
+        if (scenario == "reconnect") desks.SetRemote(true);
+        var key = scenario == "returned" ? Editor(1).Key : Editor(3).Key;
+        windows.Frames[key] = scenario == "returned" ? filled : Home;
+        desks.CheckReturns();
+        await desks.IdleAsync();
+        if (preview) Assert.Equal(key, desks.StateOf("a")!.Placed?.Window.Key);
+        else
+        {
+            Assert.Null(desks.StateOf("a")!.Placed);
+            Assert.Equal(Home, windows.Frames[key]);
+        }
+    }
+
+    [Fact]
+    public async Task ReturnedWindow_UsesScreenContainingItsCenter()
+    {
+        var (desks, windows) = await ReadyAsync(Wish("a"), Wish("b"));
+        var filled = await LoseEditorAsync(desks, windows);
+        windows.Frames[Editor(1).Key] = filled.OffsetBy(1500, 0);
+        desks.CheckReturns();
+        await desks.IdleAsync();
+        Assert.Equal(Editor(1), desks.StateOf("b")!.Placed?.Window);
+        Assert.Null(desks.StateOf("a")!.Placed);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task CloseOrQuitDuringEnumeration_PreventsAutomaticMove(bool quit, bool returned)
+    {
+        var (desks, windows) = await ReadyAsync(Wish("a"), Wish("b"));
+        var filled = await LoseEditorAsync(desks, windows);
+        var candidate = Editor(returned ? 1u : 3u);
+        windows.Frames[candidate.Key] = returned ? filled : Home;
+        windows.OnShown = () =>
+        {
+            windows.OnShown = null;
+            if (quit) desks.DeskForScreen("b")!.Quit(new(new("editor.exe", "Editor", null), 42, [candidate]));
+            else desks.Close("b", candidate);
+        };
+        desks.CheckReturns();
+        await desks.IdleAsync();
+        Assert.Null(windows.OnShown);
+        Assert.Empty(windows.Moves);
+        Assert.Null(desks.StateOf("a")!.Placed);
     }
 
     [Fact]

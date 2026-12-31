@@ -22,6 +22,7 @@ public sealed class DeskEnvironment
     public LeftBehindBook LeftBehind { get; }
     public JsonFileStore<LeftBehindBook> LeftBehindFile { get; }
     public Func<string, System.Threading.Tasks.Task>? ClearPanelsAsync { get; set; }
+    internal Action? CheckAllReturns { get; init; }
 
     public DeskEnvironment(
         IPhoneDisplays displays,

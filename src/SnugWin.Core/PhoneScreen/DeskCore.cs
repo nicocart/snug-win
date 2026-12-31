@@ -396,10 +396,10 @@ internal sealed class DeskCore
             SettleLedger(ledger);
     }
 
-    public static async Task<bool> RepayAppZoomAsync(DeskEnvironment env, PhoneRecord record)
+    public static async Task<bool> RepayAppZoomAsync(DeskEnvironment env, PhoneRecord record, Func<WindowKey, bool>? busy = null)
     {
         var other = (await env.Windows.ShownWindowsAsync(record.Window.Pid))
-            .FirstOrDefault(w => w.Key != record.Window);
+            .FirstOrDefault(w => w.Key != record.Window && busy?.Invoke(w.Key) != true);
         if (other is null) return false;
         return await env.Windows.ZoomAsync(other.Key, -record.Zoom);
     }

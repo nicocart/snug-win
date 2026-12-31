@@ -57,13 +57,14 @@ public sealed class PhoneDesk
     private int _failures;
     private bool _circuitBreakerTripped;
     private bool _verifying;
-    private bool _checkingReturns;
     private readonly Dictionary<WatchedKey, CancellationTokenSource> _watches = new();
 
     public string ScreenId => _core.ScreenId;
     public string ScreenName => _core.ScreenName;
     public ScreenBehavior Behavior => _mode.Behavior;
     public bool Prepared => _prepared;
+    internal IDeskMode Mode => _mode;
+    internal bool Remote => _remote;
     public bool Wanted => _core.Wanted;
     public ZoomGroup ZoomGroup => _touch?.ZoomGroup ?? ZoomGroup.Tablet;
     public WindowKey? PlacedWindowKey => _touch?.PlacedWindowKey;
@@ -654,6 +655,7 @@ public sealed class PhoneDesk
         _remote = on;
         if (!on)
         {
+            _touch?.StopWatchingReplacement();
             SettleDisplays();
             return;
         }
@@ -740,21 +742,12 @@ public sealed class PhoneDesk
 
     public void CheckReturns()
     {
-        if (_touch is not { HasPendingReturns: true } touch || _core.State.Work is not null || _checkingReturns)
-            return;
-        _checkingReturns = true;
-        _ = _lane.Run(async () =>
+        if (_env.CheckAllReturns is { } checkAll)
         {
-            try
-            {
-                await touch.FollowReplacementAsync();
-                await touch.TakeBackReturnedAsync();
-            }
-            finally
-            {
-                _checkingReturns = false;
-            }
-        });
+            checkAll();
+            return;
+        }
+        _ = _lane.RunCoalesced(() => DeskSet.CheckReturnsAsync(_env, [this], _ => _prepared));
     }
 
     public async Task ShutdownAsync()
