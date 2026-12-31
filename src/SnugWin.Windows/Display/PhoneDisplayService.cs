@@ -535,9 +535,13 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
             }
 
             var inventory = _topology.Inspect();
-            if (inventory.Unique(target.DriverId) == target)
+            bool identified = inventory.Unique(target.DriverId) == target;
+            bool activeMatch = active.Any(m => m.Cherry == target);
+            if (identified || activeMatch)
             {
                 if (state is not null && !state.Any(m => m.Id == target.DriverId && m.Enabled)) return false;
+                if (activeMatch && !identified)
+                    Log.Info($"Cherry 手机屏 #{target.DriverId} 仍出现在活动桌面中，PnP 身份尚未绑定完整，仍发送 Remove");
                 await _ipc.RemoveAsync([target.DriverId], ct).ConfigureAwait(false);
                 CherryMonitor? Gone() => MayStillExist(_topology.Inspect(), target) ? null : target;
                 if (await PollAsync(Gone, _timeout, ct).ConfigureAwait(false) is null) return false;
