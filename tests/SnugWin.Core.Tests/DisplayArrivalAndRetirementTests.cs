@@ -7,6 +7,38 @@ namespace SnugWin.Core.Tests;
 public sealed class DisplayArrivalAndRetirementTests
 {
     [Theory]
+    [InlineData(true, "primary")]
+    [InlineData(false, "primary")]
+    [InlineData(true, "sole")]
+    [InlineData(false, "sole")]
+    [InlineData(true, "reuse")]
+    [InlineData(false, "reuse")]
+    public async Task Retire_RechecksOutputAndIdentityAfterDriverWait(bool legacy, string change)
+    {
+        var rig = new DisplayOwnershipFixture { IsLegacyProtocol = legacy };
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor("main", primary: true));
+        var service = rig.Service();
+        uint id = await service.CreateAsync(ScreenFit.Standard);
+        rig.BeforeStateRead = _ =>
+        {
+            if (change == "sole") rig.Desktop.RemoveAt(0);
+            if (change == "primary")
+            {
+                rig.Desktop[0] = rig.Desktop[0] with { IsPrimary = false };
+                rig.Desktop[1] = rig.Desktop[1] with { IsPrimary = true };
+            }
+            if (change == "reuse")
+            {
+                rig.Unplug(id);
+                rig.Desktop.Add(DisplayOwnershipFixture.Monitor("other", rig.Plug(id)));
+            }
+        };
+        Assert.Equal(change == "reuse", await service.RetireAsync(id));
+        Assert.Empty(rig.Removes);
+        Assert.Equal(change != "reuse", service.HasRetiring(id));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task PartiallyIdentifiedArrival_IsPolledUntilBothFieldsAreAvailable(bool edidFirst)

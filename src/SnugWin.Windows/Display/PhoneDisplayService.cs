@@ -519,7 +519,8 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
     {
         try
         {
-            // Never remove a display that has become the sole active or primary desktop output.
+            // Pipe negotiation can outlive the current desktop layout. Check both proofs after it.
+            var state = await DriverStateAsync(ct).ConfigureAwait(false);
             var active = _topology.Active();
             if (active.Any(m => m.Cherry == target && (m.IsPrimary || active.Count == 1)))
             {
@@ -527,8 +528,6 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
                 return false;
             }
 
-            // Connect before rechecking the receipt, not after a potentially slow pipe negotiation.
-            var state = await DriverStateAsync(ct).ConfigureAwait(false);
             var inventory = _topology.Inspect();
             if (inventory.Unique(target.DriverId) == target)
             {
