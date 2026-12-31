@@ -37,9 +37,14 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
     private readonly ConcurrentDictionary<uint, CherryMonitor> _retiring = new();
     private readonly ConcurrentDictionary<string, byte> _observedPhysicalDevices = new(StringComparer.OrdinalIgnoreCase);
     private volatile bool _hasObservedPhysicalDisplay;
+    private readonly BannerDpi? _banner;
+    public bool BannerScaleWarning => _banner?.Warning == true;
 
     public PhoneDisplayService(VirtualDisplayIpcClient? ipc = null, SnugPaths? paths = null)
-        : this(ipc ?? new VirtualDisplayIpcClient(), paths, () => VirtualDisplayIpcClient.IsDriverPipeAvailable(), new()) { }
+        : this(ipc ?? new VirtualDisplayIpcClient(), paths, () => VirtualDisplayIpcClient.IsDriverPipeAvailable(), new())
+    {
+        _banner = new(TimeProvider.System);
+    }
 
     internal PhoneDisplayService(IVirtualDisplayIpc ipc, SnugPaths? paths, Func<bool> isPipeAvailable,
         PhoneDisplayTopology topology, TimeSpan? timeout = null)
@@ -561,7 +566,17 @@ public sealed class PhoneDisplayService : IPhoneDisplays, IAsyncDisposable
 
     internal bool HasRetiring(uint displayId) => _retiring.ContainsKey(displayId);
 
-    public void ObserveActiveMonitors(IReadOnlyList<MonitorSnapshot> active) => ObservePhysicalDisplays(active);
+    public void ObserveActiveMonitors(IReadOnlyList<MonitorSnapshot> active)
+    {
+        ObservePhysicalDisplays(active);
+        if (_banner is null) return;
+        try { _banner.Observe(active, !_ready.IsEmpty || !_retiring.IsEmpty, BannerDpi.Read); }
+        catch (Exception)
+        {
+            // Shell diagnostics must not interrupt remote session sampling.
+            _banner.Reset();
+        }
+    }
 
     private IReadOnlyList<MonitorSnapshot> ActiveDisplays()
     {

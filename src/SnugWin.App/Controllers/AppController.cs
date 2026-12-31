@@ -1858,6 +1858,7 @@ public sealed class AppController : ILogSink
             return $"远程中（{suspendedCount} 块屏等待显示布局恢复）";
         if (_desks.HasAnyDismissedTouch && _session.InEpisode)
             return "远程中（已退出触屏）";
+        if (_displays.BannerScaleWarning) return "撤屏后 Windows 通知缩放与所在屏幕不符，请检查通知是否被裁切";
         return _session.IsConnected ? "远程中" : "待机中";
     }
 
