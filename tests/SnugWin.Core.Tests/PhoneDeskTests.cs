@@ -469,6 +469,54 @@ public sealed class PhoneDeskTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true, "owned")]
+    [InlineData(false, "owned")]
+    [InlineData(true, "primary")]
+    [InlineData(false, "primary")]
+    [InlineData(true, "reuse")]
+    [InlineData(false, "reuse")]
+    public async Task SettleFailure_BatchRemovalUsesOriginalDriverReceipt(bool legacy, string change)
+    {
+        var rig = new DisplayOwnershipFixture { IsLegacyProtocol = legacy };
+        rig.Desktop.Add(DisplayOwnershipFixture.Monitor("physical", primary: true) with
+        {
+            Bounds = new(0, 0, 1920, 1080), WorkArea = new(0, 0, 1920, 1040)
+        });
+        await using var service = rig.Service(_paths);
+        var windows = new FakeWindows { OnRestore = n => { if (n <= 2) throw new IOException(); } };
+        var desks = new DeskSet(service, windows, new FakeApps(), _paths, new FakeTimeline());
+        var phone = new PhoneChoice("Phone", new PhoneScreenSpecData(1080, 1920));
+        ScreenWish wish = new("a", "手机", phone, ScreenOrientation.Portrait, ScreenFit.Standard, ScreenBehavior.Touch);
+        desks.SetWishes([wish]);
+        await desks.IdleAsync();
+        uint id = Assert.Single(rig.Adds);
+        Assert.Equal(id, desks.StateOf("a")!.DisplayId);
+        Assert.True(desks.StateOf("a")!.SettlementFailed);
+        if (change == "primary")
+        {
+            rig.Desktop[0] = rig.Desktop[0] with { IsPrimary = false };
+            rig.Desktop[1] = rig.Desktop[1] with { IsPrimary = true };
+        }
+        if (change == "reuse")
+        {
+            rig.Unplug(id);
+            rig.Desktop.Add(DisplayOwnershipFixture.Monitor("other", rig.Plug(id)));
+        }
+        desks.SetWishes([wish]);
+        desks.SettleDisplays();
+        await desks.IdleAsync();
+        Assert.Empty(rig.Removes);
+        desks.SetWishes([]);
+        await desks.IdleAsync();
+        desks.SettleDisplays();
+        await desks.IdleAsync();
+        Assert.Single(rig.Adds);
+        Assert.Equal(change == "owned" ? [id] : Array.Empty<uint>(), rig.Removes);
+        Assert.Equal(change == "primary", service.HasRetiring(id));
+        Assert.Equal(change == "owned", rig.Present.Count == 0);
+    }
+
+    [Theory]
     [InlineData("dismissed")]
     [InlineData("exclusive")]
     [InlineData("failed")]
