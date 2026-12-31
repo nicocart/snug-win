@@ -52,6 +52,7 @@ public sealed class PhoneDesk
     private int _offlineAttempts;
     private bool _offlineRebuildUsed;
     private bool _recoveringDisplay;
+    private bool _settleFailed;
     private CancellationTokenSource? _pendingRetryCts;
     private volatile Task? _pendingRetryTask;
     private int _failures;
@@ -830,6 +831,7 @@ public sealed class PhoneDesk
     private void SetDisplay((uint Id, double BornAt)? next)
     {
         _display = next;
+        _settleFailed = false;
         _core.DisplayId = next?.Id;
         _core.ResetScaleRestoreCooldown();
     }
@@ -849,7 +851,7 @@ public sealed class PhoneDesk
 
     private async Task RecoverOfflineDisplayAsync()
     {
-        if (!_core.Wanted || _core.State.Dismissed || _display is not { } current
+        if (_settleFailed || !_core.Wanted || _core.State.Dismissed || _display is not { } current
             || _core.State.ScreenPhase is not (PhoneScreenPhase.Ready or PhoneScreenPhase.Suspended)) return;
 
         bool online = _env.Displays.IsAttachedToDesktop(current.Id);
@@ -939,7 +941,21 @@ public sealed class PhoneDesk
             uint id = await _env.Displays.CreateAsync(_core.Fit, _core.ScreenName);
             SetDisplay((id, _env.Timeline.Now));
             _failures = 0;
-            await SettleAsync(before, "加屏", permanently: false);
+            bool CanSettleAgain() => _core.Wanted && !_core.State.Dismissed && _display?.Id == id
+                && !_env.Displays.IsRemoteExclusiveDisplayActive()
+                && _env.Displays.IsAttachedToDesktop(id)
+                && _env.Displays.BoundsOf(id) is not null && _env.Displays.FitOf(id) is not null;
+            try
+            {
+                await SettleAsync(before, "加屏", permanently: false);
+            }
+            catch (Exception first) when (first is not OperationCanceledException
+                and not PhoneScreenException { IsSafetyAbort: true } && CanSettleAgain())
+            {
+                Log.Warn($"加屏后整理失败，在原屏 #{id} 上重试一次：{first.GetType().Name}");
+                await SettleAsync(before, "加屏", permanently: false);
+                if (!CanSettleAgain()) throw new InvalidOperationException("整理后未能确认原屏仍可用");
+            }
             _core.State = _core.State with
             {
                 Notice = null,
@@ -950,6 +966,20 @@ public sealed class PhoneDesk
         }
         catch (Exception ex)
         {
+            // Once CreateAsync has succeeded, keep the handle for normal retirement.
+            // Retrying creation here would leave an untracked output on the desktop.
+            if (_display is { } created)
+            {
+                _settleFailed = true;
+                _core.State = _core.State with
+                {
+                    ScreenPhase = PhoneScreenPhase.Suspended,
+                    DisplayId = created.Id,
+                    Notice = new DeskNotice.ScreenNotReady()
+                };
+                Log.Error($"加屏后整理失败，保留虚拟屏 #{created.Id}，请关闭后重新启用：{ex.GetType().Name}");
+                return;
+            }
             SetDisplay(null);
             _core.State = _core.State with { ScreenPhase = PhoneScreenPhase.Failed, DisplayId = null };
             Log.Error($"加虚拟屏失败：{ex.Message}");

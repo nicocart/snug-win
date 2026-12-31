@@ -162,7 +162,14 @@ public sealed class PhoneDeskTests : IDisposable
         public Task<RectD?> CloseButtonAsync(WindowKey window) => Task.FromResult<RectD?>(null);
         public Task<Dictionary<WindowKey, RectD>> FramesAsync(int pid) => Task.FromResult(new Dictionary<WindowKey, RectD>(Frames));
         public Task<Dictionary<WindowKey, RectD>> SnapshotAsync() => Task.FromResult(new Dictionary<WindowKey, RectD>(Frames));
-        public Task RestoreAsync(IReadOnlyDictionary<WindowKey, RectD> snapshot, WindowKey? except) => Task.CompletedTask;
+        public int Restores { get; private set; }
+        public Action<int>? OnRestore { get; init; }
+
+        public Task RestoreAsync(IReadOnlyDictionary<WindowKey, RectD> snapshot, WindowKey? except)
+        {
+            OnRestore?.Invoke(++Restores);
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class FakeApps : IAppControl
@@ -430,6 +437,62 @@ public sealed class PhoneDeskTests : IDisposable
             Assert.Contains($"撤掉的手机屏 #{id} 已下线", messages);
         }
         finally { Log.Logged -= Capture; }
+    }
+
+    [Theory]
+    [InlineData(1, PhoneScreenPhase.Ready)]
+    [InlineData(2, PhoneScreenPhase.Suspended)]
+    public async Task SettleFailure_KeepsCreatedDisplayAndRetiresItOnce(int failures, PhoneScreenPhase phase)
+    {
+        var displays = new FakeDisplays();
+        var windows = new FakeWindows
+        {
+            OnRestore = n => { if (n <= failures) throw new IOException(); }
+        };
+        var desk = new PhoneDesk(displays, windows, new FakeApps(), _paths, new FakeTimeline());
+        desk.SetWanted(true);
+        await desk.IdleAsync();
+        desk.SettleDisplays();
+        await desk.IdleAsync();
+
+        Assert.Equal(1, displays.CreateCount);
+        Assert.Equal(2, windows.Restores);
+        Assert.Equal(phase, desk.State.ScreenPhase);
+        Assert.NotNull(displays.ActiveId);
+        Assert.Equal(displays.ActiveId, desk.State.DisplayId);
+
+        desk.SetWanted(false);
+        await desk.IdleAsync();
+        Assert.Equal(1, displays.RetireCount);
+        Assert.Null(displays.ActiveId);
+    }
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("safety")]
+    [InlineData("detached")]
+    public async Task SettleInterrupted_DoesNotRetryOrForgetTheDisplay(string reason)
+    {
+        var displays = new FakeDisplays();
+        var windows = new FakeWindows
+        {
+            OnRestore = n =>
+            {
+                if (n != 1) return;
+                if (reason == "cancel") throw new OperationCanceledException();
+                if (reason == "safety") throw new PhoneScreenException(PhoneScreenErrorKind.CreateFailed, "unsafe", isSafetyAbort: true);
+                displays.Detached = true;
+                throw new IOException();
+            }
+        };
+        var desk = new PhoneDesk(displays, windows, new FakeApps(), _paths, new FakeTimeline());
+        desk.SetWanted(true);
+        await desk.IdleAsync();
+
+        Assert.Equal(1, displays.CreateCount);
+        Assert.Equal(1, windows.Restores);
+        Assert.Equal(PhoneScreenPhase.Suspended, desk.State.ScreenPhase);
+        Assert.Equal(displays.ActiveId, desk.State.DisplayId);
     }
 
     [Fact]
