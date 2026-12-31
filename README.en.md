@@ -29,6 +29,7 @@ Display and input enhancements for remote Windows PCs<br>A dedicated virtual scr
 
 | Date | Announcement |
 | :--- | :--- |
+| **2026‑12‑31** | **v1.11.2 · Window ownership and display recovery**. Only one screen follows a replacement window. Canceling a save prompt restores close-button interception. If desktop setup fails after creation, disable and re-enable the affected screen. After the last screen is removed, SnugWin can warn about unusual Windows notification scaling. Thanks to UTZSTG (#15, #16) and zephyr4123 (Snug v2.17.3). |
 | **2026‑12‑29** | **v1.11.1 · Panel retirement, rotated geometry and settings fixes**. Touch and Desktop panels close before display retirement. Owned virtual displays recognize resolution steps, fill windows and fit dialogs in their observed orientation. Fixes resolution-window initialization (#13), Fit remote dropdown refresh (#14), and transient unreadable UU UIA state (#11). Persistently unreadable state still expires after at most 10 seconds of cached data. Thanks to UTZSTG (#13/#14), xiongying524 (#11), and upstream ariskmliu (#74) and longhaoleo (#97). Unattributed physical display rotation is preserved, never forcibly reversed; the new paths have not been tested on hardware. |
 | **2026‑12‑26** | **v1.11.0 · Multi-monitor recovery, full screen and physical display gestures** |
 | **2026‑12‑18** | 🔧 **CrossDesk 1.7.12+** — SnugWin recognizes the new log format, ignores stale session events and no longer reports a disconnect when you reopen the CrossDesk window. Thanks to aquafeeel for [PR #10](https://github.com/nicocart/snug-win/pull/10). |
@@ -40,11 +41,15 @@ Display and input enhancements for remote Windows PCs<br>A dedicated virtual scr
 - **Physical display gestures** are off by default. Enable them in gesture settings or the tray. With the master switch on and a live connection, SnugWin handles Windows-marked injected events and leaves local hardware mouse input alone. Gestures stop on disconnect and resume on reconnect. Swipe to scroll. Hold for half a second before dragging to select text or move windows (UU and non-Android CrossDesk only, unsupported on AskLink, RustDesk, ToDesk and Android CrossDesk). Turn this off for remote mouse use.
 - **Multi-monitor recovery** keeps the primary at the origin and moves newly added virtual displays together with restored displays when needed. Windows keeps its layout if restoring it would break pointer access between physical displays along shared edges.
 
+v1.11.2 adapts the window fixes from [Snug v2.17.3](https://github.com/zephyr4123/snug/releases/tag/v2.17.3) to Windows. A replacement window stays with one screen. SnugWin skips windows that another screen still needs to restore, windows being closed and apps that are quitting. Outside a remote session, a resident primary or prepared screen leaves newly opened windows alone. After a save prompt closes, SnugWin checks the window again before intercepting its close button.
+
+If desktop setup keeps failing, turn the affected screen off and back on in Settings → Multi-Screen. SnugWin keeps its ID for removal and blocks new app launches and window moves to that screen. The [notification scaling check](docs/limitations.en.md#general) only displays a warning and logs DPI values.
+
 v1.11.1 includes Windows-applicable fixes from upstream [v2.17.1](https://github.com/zephyr4123/snug/releases/tag/v2.17.1) / [v2.17.2](https://github.com/zephyr4123/snug/releases/tag/v2.17.2): Touch and Desktop screens close their App Library, home bar and screenshot panels before retirement and wait for the UI to finish. Owned virtual displays use their observed orientation to recognize and switch resolution steps, fill windows and fit attached dialogs; returning to the original orientation keeps the same step. If another display changes orientation during a topology operation, SnugWin logs both angles, leaves its mode and windows alone, and skips relative layout recovery for that operation. Windows cannot reliably attribute that change to the system, a remote client or the user, so physical displays are not rotated automatically. See the [announcements](docs/announcements.en.md).
 
 🤝 **Our position**: SnugWin is an independent community project with no commercial ties to UU Remote, CrossDesk, AskLink, RustDesk, or ToDesk. UU Remote has moved multi-display and virtual display features to VIP; whether to subscribe depends on your own needs, and there is no need to subscribe just for SnugWin. Its remote integration is a plug-and-play adapter layer, so pull requests adding other remote apps and forks are welcome (see [Development](#-development)).
 
-> Faithfully follows the product design, per-remote Fit remote (`适配远控`) viewport sizing, Touch-mode auto-stepping for attached Open/Save dialogs, CrossDesk 1.7.8 per-connection discovery & Android gestures, RustDesk 1.5.4+ log-based session detection, per-screen Touch/Desktop mode switching, split Phone/Tablet zoom tiers, App Library recent-use sorting & pinning, multi-display relative layout restoration, snapshot-consistent multi-screen batch retirement, and state machines of upstream [**zephyr4123/snug**](https://github.com/zephyr4123/snug) (`v2.17.0`, MIT License), engineered natively for **Windows 10 / 11 + NetEase UU Remote / CrossDesk / AskLink / RustDesk (self-hosted) / ToDesk**.
+> Faithfully follows the product design, per-remote Fit remote (`适配远控`) viewport sizing, Touch-mode auto-stepping for attached Open/Save dialogs, CrossDesk 1.7.8 per-connection discovery & Android gestures, RustDesk 1.5.4+ log-based session detection, per-screen Touch/Desktop mode switching, split Phone/Tablet zoom tiers, App Library recent-use sorting & pinning, multi-display relative layout restoration, snapshot-consistent multi-screen batch retirement, and state machines of upstream [**zephyr4123/snug**](https://github.com/zephyr4123/snug) (`v2.17.3`, MIT License), engineered natively for **Windows 10 / 11 + NetEase UU Remote / CrossDesk / AskLink / RustDesk (self-hosted) / ToDesk**.
 
 ---
 
@@ -181,6 +186,8 @@ See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for attributions.
 ---
 
 ## 🙏 Acknowledgments
+
+Thanks to [@UTZSTG](https://github.com/UTZSTG) for retaining a newly created display after a setup failure [#15](https://github.com/nicocart/snug-win/pull/15) and for the notification DPI check [#16](https://github.com/nicocart/snug-win/pull/16). Thanks to [@zephyr4123](https://github.com/zephyr4123) for the window ownership and save prompt fixes in Snug v2.17.3.
 
 Thanks to yupeng for upstream [PR #94](https://github.com/zephyr4123/snug/pull/94), which keeps external displays reachable when adding or removing virtual displays.
 

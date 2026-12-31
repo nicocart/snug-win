@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.11.2"
 #endif
 #ifndef RootDir
   #define RootDir ".."
